@@ -12,6 +12,24 @@ Clausura is a platform-agnostic agent CLI tool built for CI/CD pipelines. It run
 
 **Key philosophy: closed-loop execution with deterministic gating.** The LLM finds issues. The rule engine decides if they matter. Your pipeline gets a binary answer.
 
+## Clausura vs. generic agent harnesses
+
+General-purpose agent harnesses (DeepSeek Harness, Claude Code, Codex and similar) optimize for open-ended interactive work: flexible plugin stacks, long-lived sessions, sub-agent orchestration, and human-in-the-loop approvals. They deliberately leave verdicts, structured output and resource bounds to the caller — their "success" means "the agent stopped", not "the task is done".
+
+Clausura occupies the other side of the same problem and is deliberately *not* a general harness:
+
+| | Generic agent harness | Clausura |
+|---|---|---|
+| Success semantics | last turn ended cleanly | gating rules evaluated over structured findings |
+| Verdict | none (bare text output) | exit code 0/1/2/3 + SARIF v2.1.0 |
+| Run bounds | unbounded (waits for quiescence) | `max_iterations`, `timeout_secs`, `token_budget`, `max_total_tokens` |
+| Incomplete run | silent partial result | fail-closed by default (`on_incomplete: fail`) |
+| Extensibility | plugin framework (everything swappable) | skills + MCP tools + preflight checks; static single binary |
+| Deployment | runtime + plugins to install | one static binary, zero runtime dependencies |
+| Audit trail | session event log (append-only) | append-only run event log + findings ledger + context archives |
+
+If you are building an interactive coding agent, use a generic harness. If you need a *deterministic gate in CI* — an agent that must finish within bounds and produce a pass/fail answer a pipeline can trust — that is what Clausura is for.
+
 **Use cases**
 
 - **Code review gating** -- flag violations in pull requests before merge
@@ -28,7 +46,7 @@ Clausura is a platform-agnostic agent CLI tool built for CI/CD pipelines. It run
 curl -fsSL https://raw.githubusercontent.com/liuyanghejerry/Clausura/main/install.sh | bash
 ```
 
-The script detects your OS and architecture, downloads the latest release from GitHub, and installs it to `/usr/local/bin` or `~/.local/bin`.
+The script detects your OS and architecture, downloads the latest release from GitHub, verifies the tarball against the release's `checksums.txt` (SHA256), and installs it to `/usr/local/bin` or `~/.local/bin`.
 
 ### Cargo
 
@@ -169,8 +187,71 @@ clausura run --dry-run  # show the execution plan
 |------|---------------|------------------------------------------|
 | 0    | Pass          | All gating rules satisfied               |
 | 1    | Fail          | A rule with `action: fail` was violated  |
-| 2    | Error         | Runtime error (provider, timeout, etc.)  |
+| 2    | Error         | Runtime error (provider, timeout, etc.), or an incomplete agent run with `on_incomplete: fail` |
 | 3    | Config error  | Invalid configuration                    |
+
+## Using Skills
+
+Clausura 1.2.0+ can reuse community skill files (Markdown) as review prompts. Skills answer "what and how to review", while gating rules answer "how many findings is too many" — the two are cleanly separated.
+
+Skills use **progressive disclosure**: only a catalog (name + one-line description per skill) is inlined into the system prompt. The agent loads a skill's full body on demand via the `read_skill` tool, which saves token budget for the review itself instead of spending it on instructions up front.
+
+### Skill file format
+
+A skill is a Markdown file, optionally with YAML frontmatter:
+
+```markdown
+---
+name: security-review
+description: 检查 SQL 注入、XSS、硬编码密钥
+---
+
+# 安全代码审查
+
+## SQL 注入
+- 任何字符串拼接构造的 SQL 查询
+- rule_id: `sql-injection`
+- severity: `error`
+```
+
+The frontmatter is stripped from the body; `name` and `description` feed the catalog. Without frontmatter, the name falls back to the reference's basename and the description to the first body line.
+
+### Referencing skills
+
+```yaml
+task:
+  skill_prompts:
+    # Local file (relative to workspace or absolute)
+    - ./skills/security-review.md
+
+    # Named skill (looks in .clausura/skills/<name>/SKILL.md,
+    # then ~/.clausura/skills/<name>/SKILL.md)
+    - security-review
+    - team/vue-best-practices
+
+  # Optional: append your own extra instructions
+  prompt_template: |
+    另外检查：禁止 console.log
+
+  gating:
+    - rule: sql-injection
+      max_findings: 0
+      action: fail
+```
+
+### Installing community skills
+
+```bash
+# Project-level (only this repo)
+mkdir -p .clausura/skills/security-review
+cp ~/Downloads/security-review-SKILL.md .clausura/skills/security-review/SKILL.md
+
+# User-level (available to all your projects)
+mkdir -p ~/.clausura/skills/team/vue-check
+cp ~/Downloads/vue-check-SKILL.md ~/.clausura/skills/team/vue-check/SKILL.md
+```
+
+See [`examples/`](examples/) for ready-to-use skill files and a sample configuration.
 
 ## Configuration Reference
 
@@ -195,17 +276,41 @@ task:
 
   # Prompt
   prompt_template: "{{task_description}}"  # Default. The agent's system prompt.
+  skill_prompts: []                           # Optional. Reuse community skill files.
+                                               # Supports local paths, named references,
+                                               # and remote URLs.
 
   # Limits
-  token_budget: 32000                # Default. Max total tokens across all LLM calls.
+  token_budget: 32000                # Default. Context-window budget: older messages are
+                                     # truncated (and archived) when the conversation
+                                     # approaches this size.
+  max_total_tokens: 200000           # Optional. Cap on cumulative billed tokens across all
+                                     # LLM calls in one run; the run stops (marked incomplete)
+                                     # when reached. Unset means no cap.
+  auto_compact: false                # Default. When true, dropped context is summarized with
+                                     # an LLM call and injected back instead of a bare hint.
+  max_compactions: 3                 # Default. Per-run cap on auto-compact calls. 0 disables.
+  findings_ledger: true              # Default. Persist interim findings to a disk ledger and
+                                     # merge them back before the final answer, so findings from
+                                     # truncated iterations are never lost.
   timeout_secs: 300                  # Default. Max wall-clock time in seconds.
+  max_iterations: 10                 # Default. Max agent loop iterations.
+  shell_timeout_secs: 120            # Default. Per-command timeout for shell_exec.
+
+  # Optional tool allowlist
+  tool_allowlist:                    # Restrict shell commands to these argv prefixes.
+    - git status                     # "git status" allows that subcommand tree only.
+    - cargo test                     # A bare name (e.g. "git") allows all subcommands.
+  shell_env_passthrough: []          # Default. Extra env vars forwarded to shell_exec
+                                     # commands (exact names only; secret-looking names
+                                     # like *_KEY / *_TOKEN are refused).
 
   # Safety
   ambiguity_policy: fail_closed      # "fail_closed" or "proceed_with_caution".
-
-  # Optional tool allowlist
-  tool_allowlist:                    # Restrict shell commands to these binaries.
-    - git
+  on_incomplete: fail                # "fail" (exit 2, default) or "pass" (continue with
+                                     # partial results, marked incomplete in logs and SARIF).
+                                     # Applies when the agent loop ends without a clean stop
+                                     # (context truncated or iteration limit reached).
 
   # Gating rules
   gating:                            # Optional. Evaluated in order.
@@ -234,8 +339,12 @@ task:
 | `CLAUSURA_MODEL`        | `task.model`         |
 | `CLAUSURA_VENDOR`       | `task.vendor`        |
 | `CLAUSURA_AMBIGUITY_POLICY` | `task.ambiguity_policy` |
+| `CLAUSURA_ON_INCOMPLETE` | `task.on_incomplete` |
 | `CLAUSURA_TOKEN_BUDGET` | `task.token_budget`  |
+| `CLAUSURA_MAX_TOTAL_TOKENS` | `task.max_total_tokens` |
 | `CLAUSURA_TIMEOUT`      | `task.timeout_secs`  |
+| `CLAUSURA_SHELL_TIMEOUT` | `task.shell_timeout_secs` |
+| `CLAUSURA_MAX_ITERATIONS` | `task.max_iterations` |
 
 Config loading priority: YAML file < CLI flags < environment variables.
 
@@ -250,6 +359,8 @@ clausura run [OPTIONS]
       --api-key <KEY>       API key
       --token-budget <N>    Token budget override
       --timeout <SECS>      Timeout override
+      --max-iterations <N>  Max agent loop iterations  [default: 10]
+      --shell-timeout <SECS>  Per-command shell_exec timeout  [default: 120]
       --workspace <PATH>    Workspace root            [default: cwd]
       --output <PATH>       SARIF output path          [default: clausura-output.sarif]
       --resume              Resume from last checkpoint
@@ -266,6 +377,15 @@ clausura snapshot show [--thread <ID>]                  Show the latest checkpoi
 clausura snapshot show --id <UUID> [--thread <ID>]     Show a specific checkpoint
 clausura snapshot delete --thread <ID>                  Delete all checkpoints for a thread
 ```
+
+Effect-oriented evaluation:
+
+```
+clausura eval --config eval.yaml                          Run all scenarios (needs CLAUSURA_API_KEY)
+clausura eval --baseline eval-results/eval-report.json    Diff against a previous run
+```
+
+See [`eval/`](eval/) and [`docs/guide/eval.md`](docs/guide/eval.md).
 
 ## CI Integration
 
@@ -292,7 +412,10 @@ Use the composite action directly:
     vendor: openai
     token_budget: 32000
     timeout: 300
+    version: latest        # optional: release version to install (e.g. "1.0.8", default "latest")
 ```
+
+The action downloads the matching release binary for the runner's OS/arch (Linux and macOS, x86_64 and aarch64), verifies it against the release's SHA256 `checksums.txt`, and adds it to `PATH` before running.
 
 Or run via the binary:
 
@@ -340,11 +463,119 @@ clausura run
 
 Custom context variables for Generic CI: `CI_REPO`, `CI_PR_NUMBER`, `CI_COMMIT_SHA`, `CI_BRANCH`.
 
+### Supported platforms
+
+Clausura supports Linux and macOS. **Windows is not supported** (a documented non-goal, not "not yet") — on Windows, run Clausura under WSL2 or use the Docker image instead.
+
+## MCP Integration
+
+Clausura can connect to external servers through the **Model Context Protocol (MCP)**, a standardized JSON-RPC-based protocol for LLM tool discovery and invocation.
+
+### Configuration
+
+Declare MCP servers in your `.clausura.yaml`:
+
+```yaml
+task:
+  mcp_servers:
+    - name: lsp
+      command: agent-lsp
+      args: []
+    - name: github
+      command: npx
+      args: ["-y", "@anthropic/mcp-server-github"]
+      env:
+        GITHUB_TOKEN: "${GITHUB_TOKEN}"
+```
+
+Clausura spawns each server at task start, performs the MCP initialize handshake, discovers available tools via `tools/list`, and registers them as `mcp__<server>__<tool>` in the agent's tool list.
+
+### Preflight checks
+
+Before the agent loop runs, you can configure "preflight" MCP tool calls whose output is parsed into deterministic `Finding` objects and passed directly through the gating rule engine — bypassing the LLM entirely. This is ideal for LSP diagnostics:
+
+```yaml
+task:
+  mcp_servers:
+    - name: lsp
+      command: agent-lsp
+
+  preflight:
+    - mcp_server: lsp
+      tool: get_diagnostics
+      args:
+        path: "."
+      rule_id_prefix: "lsp-"
+
+  gating:
+    - rule: lsp-error
+      min_severity: error
+      max_findings: 0
+      action: fail
+```
+
+Preflight findings are also summarized in the agent's context so the LLM-aware review can build on them.
+
+### LSP code intelligence
+
+For semantic code analysis beyond diagnostics, pair MCP with a skill guide:
+
+```yaml
+task:
+  skill_prompts:
+    - examples/skills/code-review-with-lsp/SKILL.md
+```
+
+The skill tells the agent to use LSP tools — `hover`, `definition`, `references`, `symbols` — for type information, navigation, and impact analysis.
+
+### CI environment setup
+
+MCP servers need to be installed in your CI environment. For LSP support with `agent-lsp`:
+
+```dockerfile
+# Docker example
+FROM rust:latest
+
+# Install Clausura
+RUN curl -fsSL https://raw.githubusercontent.com/liuyanghejerry/Clausura/main/install.sh | bash
+
+# Install agent-lsp (MCP → LSP bridge)
+RUN curl -fsSL https://raw.githubusercontent.com/blackwell-systems/agent-lsp/main/install.sh | sh
+
+# Install language servers per project language
+RUN rustup component add rust-analyzer
+RUN npm i -g typescript-language-server
+RUN pip install pyright
+```
+
+For GitHub Actions:
+
+```yaml
+- uses: liuyanghejerry/Clausura@v1
+  with:
+    config: .clausura.yaml
+    api_key: ${{ secrets.LLM_API_KEY }}
+
+- name: Install agent-lsp
+  run: curl -fsSL https://raw.githubusercontent.com/blackwell-systems/agent-lsp/main/install.sh | sh
+
+- name: Install language servers
+  run: |
+    rustup component add rust-analyzer
+    npm i -g typescript-language-server
+    pip install pyright
+
+- name: Run review with LSP
+  run: clausura run
+  env:
+    CLAUSURA_API_KEY: ${{ secrets.LLM_API_KEY }}
+```
+
 ## Architecture
 
 ### Agent loop (reason -> act -> observe)
 
-Clausura runs a bounded agent loop of up to 10 iterations. Each iteration:
+Clausura runs a bounded agent loop of up to `max_iterations` iterations (default 10, configurable via YAML, `--max-iterations`, or `CLAUSURA_MAX_ITERATIONS`). Each iteration:
 
 1. Sends the conversation (system prompt + accumulated messages) to the LLM
 2. If the LLM calls a tool, executes it and feeds the result back
@@ -353,11 +584,34 @@ Clausura runs a bounded agent loop of up to 10 iterations. Each iteration:
 
 The system prompt is built from `prompt_template` plus available tool definitions. The LLM is instructed to respond in JSON with a `findings` array.
 
-### Context truncation and archiving
+### Context truncation, archiving, and auto-compact
 
 When the conversation exceeds the configured `token_budget`, Clausura automatically truncates older messages to stay within limits. Dropped messages are not silently discarded — they are archived to `.clausura/archives/context-dump-{task_id}-{seq}.log` inside the workspace as JSON lines. A hint message is injected into the conversation telling the LLM where to find the archived context, so it can retrieve earlier findings via the `read_file` tool if needed.
 
+With `auto_compact: true`, the dropped messages are instead **summarized with a single LLM call** and the summary is injected at the truncation boundary, so the agent keeps its memory of earlier findings, files examined, and decisions across truncation. The full transcript is still archived. Auto-compact never changes the run's pass/fail semantics:
+
+- Summary calls are billed and counted against `max_total_tokens`, but the call is **skipped** if it would not fit under the remaining quota.
+- If the summarization call fails or times out, Clausura silently falls back to the bare truncation hint.
+- Summaries are sized to the headroom the retained context leaves under the truncation threshold (capped at 10% of `token_budget`); oversized output is trimmed. A compacted context always stays within budget, so a successful compaction can never push the run into "incomplete".
+- `max_compactions` bounds the number of summary calls per run (default 3) to prevent compaction loops on very long tasks.
+
+### Reactive compaction
+
+Proactive truncation relies on a token-count heuristic, which underestimates code-heavy contexts. When a provider **rejects a request as over its context window** (HTTP 400 with a context-length error), Clausura compacts reactively: it truncates to 50% of the budget (archiving the dropped messages, with auto-compact if enabled) and **retries the same request once**. A second overflow after compaction marks the run incomplete instead of retrying forever.
+
+### Findings ledger (disk-backed memory)
+
+Compaction is lossy by design, so Clausura also keeps a **lossless, deterministic memory** on disk: whenever the agent emits findings in a response, they are appended to `{workspace}/.clausura/archives/findings-ledger-{task_id}.jsonl` (one JSON object per line). When the run finishes, the final findings are **merged with the ledger** — the final response wins on conflicts, and findings from iterations that were truncated out of context are appended back. No extra LLM calls are involved; the merge is plain deduplication keyed on `rule_id` + location + message. Disable with `findings_ledger: false` (env `CLAUSURA_FINDINGS_LEDGER=false`).
+
 On successful completion (exit code 0), archive files are automatically cleaned up. On failure (exit code 1-3), they are preserved for debugging and audit.
+
+### Incomplete runs fail closed
+
+If the agent loop ends without a clean stop — the context could not be truncated further, the model hit a length limit, the `max_total_tokens` cap was reached, or `max_iterations` was exhausted — the extracted findings may be partial. By default (`on_incomplete: fail`) Clausura fails closed: the run exits with code 2 and a clear error message, so an incomplete review can never silently pass a `max_findings: 0` gate. With `on_incomplete: pass`, the previous behavior is kept (gating rules evaluate the partial findings), but a warning is logged and the SARIF output is annotated with `"properties": {"incomplete": true}` on the run.
+
+### Findings schema retries
+
+A Stop response whose findings JSON fails to parse no longer fails the run immediately. Clausura sends the parse error plus the expected schema back to the model as a corrective prompt and gives it up to **2 retries**; a persistently malformed final answer still errors (`MalformedFindings`, exit 2).
 
 ### Deterministic rule engine
 
@@ -374,9 +628,11 @@ No LLM calls, no heuristics. Just deterministic logic your pipeline can trust.
 
 Three vendor categories: OpenAI-compatible (works with OpenAI, DeepSeek, Groq, Ollama, vLLM, Mistral), Anthropic-compatible (native Claude Messages API), and Custom (configurable enterprise endpoints). Factory function `create_provider()` dispatches on vendor type.
 
+Each LLM request has its own per-request timeout (default 120s), independent of the task's overall wall-clock `timeout_secs`. Failed requests are retried with exponential backoff (up to 3 retries by default) on HTTP 429, 5xx, and network errors — the `Retry-After` response header is honored when present. Other 4xx responses (e.g. 401, 400) fail immediately without retrying.
+
 ### Tool sandboxing
 
-Five built-in tools:
+Five built-in tools plus on-demand skill loading:
 
 | Tool          | Description                                      | Restrictions                           |
 |---------------|--------------------------------------------------|----------------------------------------|
@@ -384,15 +640,32 @@ Five built-in tools:
 | `list_files`  | List directory contents, with recursive depth, glob filtering, and optional file sizes | Sandboxed to workspace; skips `.clausura/` |
 | `grep`        | Search text patterns across files with literal or regex mode, extension filtering, and binary-skip | Auto-excludes `.git`, `target`, `.clausura`, `node_modules` |
 | `git_diff`    | Run `git diff` with optional base ref or staged  | Operates inside workspace only         |
-| `shell_exec`  | Execute allowed shell commands                   | Restricted to `tool_allowlist` entries |
+| `shell_exec`  | Execute an allowed command (argv form, no shell) | Restricted to `tool_allowlist` argv prefixes; dangerous flags denied; scrubbed env |
+| `read_skill`  | Load a configured review skill's full body by name (progressive disclosure) | Only serves skills resolved from `skill_prompts` at config load; no filesystem access |
 
-The `shell_exec` tool is locked by default (empty allowlist = no commands). Explicitly list allowed binaries to enable it. All file access is sandboxed to the workspace root.
+The `shell_exec` tool is locked by default (empty allowlist = no commands). Explicitly list allowed commands to enable it. It takes an `argv` array (e.g. `{"argv": ["git", "status"]}`) and executes `argv[0]` directly **without a shell** — shell metacharacters like `;`, `|`, `$()` or `>` are passed through as literal arguments and have no effect, so they cannot be used to bypass the allowlist. Commands run with `current_dir` set to the workspace root, but allowed commands can access paths outside the workspace via arguments.
+
+**Allowlist prefix rules.** Each `tool_allowlist` entry is an argv prefix split on whitespace: an invocation is allowed when its leading tokens equal a rule's tokens. `"git status"` allows `["git", "status"]` and `["git", "status", "--short"]`, but not `["git", "log"]`. A bare program name (e.g. `"git"`) is a length-1 prefix and allows all subcommands of that program (backward compatible). The rule's first token also matches by basename, so `["/usr/bin/git", "status"]` satisfies a `"git status"` rule.
+
+**Dangerous-flag denylist.** On top of the allowlist, known-risky flags are rejected regardless of position (scanning stops at the first `--`, whose following tokens are operands): `git -c`, `git --exec-path`, `git --git-dir`, `git --work-tree`, `tar --checkpoint-action`, `tar --to-command`. Both exact and attached forms are caught (`-c foo`, `-cfoo`, `--git-dir=/x`).
+
+**Environment scrubbing.** Commands run with a minimal, deny-by-default environment: a fixed `PATH` (`/usr/local/bin:/usr/bin:/bin`, plus `$HOME/.cargo/bin` if it exists), `HOME`/`TERM`/`LANG`/`TMPDIR`/`CI` forwarded when present, and safety overrides (`GIT_PAGER=cat`, `PAGER=cat`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, `GIT_EDITOR=:`, `EDITOR=:`). Everything else — including `CLAUSURA_API_KEY`, `LD_PRELOAD`, `GIT_SSH_COMMAND`, `SSH_AUTH_SOCK`, `BASH_ENV` — is dropped. `shell_env_passthrough` can forward additional variables by exact name; `CLAUSURA_API_KEY` and names ending in `_KEY`, `_TOKEN`, `_SECRET` or `_PASSWORD` are refused with a warning.
+
+**Per-command timeout.** Each command is killed after `shell_timeout_secs` (default 120; override with `--shell-timeout` or `CLAUSURA_SHELL_TIMEOUT`) and the tool returns a `Command timed out after Ns and was killed` result.
+
+Tool outputs are truncated at 32 KB or 1000 lines (whichever comes first). When a spill store is attached (always, in `clausura run`), the *full* output is first written to `{workspace}/.clausura/archives/tool-output-{task_id}-{seq}.txt`, and the truncated result carries a locator hint — the agent can page through the rest with `read_file`'s `offset`/`limit` instead of losing it. Without truncation, a `[output truncated ...]` marker is still appended — narrow the query or use `read_file`'s `offset`/`limit` to page through large outputs.
+
+The agent loop also detects **repeat tool calls** (same tool, same arguments — argument order normalized): at 3/5/8 identical consecutive invocations it injects an escalating advisory reminder, so the model breaks out of loops before `max_iterations` expires.
+
+### Run event log (append-only)
+
+Every run writes an append-only JSON-lines event log at `{workspace}/.clausura/archives/run-{task_id}.events.jsonl`: the full LLM request/response at each step, every tool call and result, context-truncation events (with archive paths and compaction summaries), and checkpoints carrying the complete message state. Failed CI runs can be audited and partially replayed from this log alone; successful runs clean it up with the other archives.
 
 ### Memory snapshots (SQLite checkpoints)
 
-On every run, the agent's message history is serialized (MessagePack) and saved to `~/.clausura/checkpoints.db`. You can resume a truncated or interrupted run with `--resume`. Snapshots include a thread ID, version number, and truncation flag.
+On every run, the agent's message history is serialized (MessagePack) and saved to `~/.clausura/checkpoints.db`. You can resume a truncated or interrupted run with `--resume`. Snapshots include a thread ID, version number, and truncation flag. The same state is also recorded as a `checkpoint` event in the workspace's append-only run event log, so `--resume` **falls back to the event log** when the SQLite store is unavailable — e.g. in ephemeral CI containers without a persistent home/volume, where checkpoints previously did not survive between runs.
 
-Use `clausura snapshot list` and `clausura snapshot show` to inspect saved state.
+Use `clausura snapshot list` and `clausura snapshot show` to inspect saved state (SQLite store only).
 
 ### SARIF output
 

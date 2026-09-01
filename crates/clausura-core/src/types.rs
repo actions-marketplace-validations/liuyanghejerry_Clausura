@@ -131,6 +131,9 @@ pub struct Finding {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<Location>,
+    /// Best-effort supporting evidence; not gate-critical. Several models
+    /// omit it, so it defaults to empty instead of failing schema validation.
+    #[serde(default)]
     pub evidence: String,
 }
 
@@ -178,6 +181,19 @@ pub struct GateResult {
 pub enum AmbiguityPolicy {
     FailClosed,
     ProceedWithCaution,
+}
+
+/// Policy for handling incomplete agent runs (context truncated or the
+/// iteration limit exhausted without a clean `Stop`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OnIncompletePolicy {
+    /// Fail closed: treat the run as an error (exit code 2).
+    #[default]
+    Fail,
+    /// Continue with the partial result (warning + SARIF annotation).
+    Pass,
 }
 
 /// Supported LLM vendor API types.
@@ -370,12 +386,72 @@ pub struct TaskContract {
     pub prompt_template: String,
     #[serde(default)]
     pub tool_allowlist: Vec<String>,
+    /// Context-window budget: drives truncation of the conversation.
     pub token_budget: u64,
+    /// Optional cap on cumulative tokens billed across all LLM calls in one
+    /// run. When reached, the agent loop stops and the run is marked
+    /// incomplete. `None` means no cap.
+    #[serde(default)]
+    pub max_total_tokens: Option<u64>,
+    /// When true, the agent loop summarizes messages dropped by context
+    /// truncation with an LLM call and injects the summary at the truncation
+    /// boundary instead of a bare "context trimmed" hint. Default false.
+    #[serde(default)]
+    pub auto_compact: bool,
+    /// Per-run cap on auto-compaction LLM calls. Guards against compaction
+    /// loops on long-running tasks. Default 3; 0 disables compaction even
+    /// when `auto_compact` is true.
+    #[serde(default = "default_max_compactions")]
+    pub max_compactions: u32,
+    /// When true, findings the agent emits during the run are appended to a
+    /// JSON-lines ledger on disk (`{workspace}/.clausura/archives/`). Before
+    /// returning, the final findings are merged with the ledger so findings
+    /// from earlier iterations survive context truncation/compaction. Default
+    /// true; costs no LLM calls and is deterministic.
+    #[serde(default = "default_findings_ledger")]
+    pub findings_ledger: bool,
+    /// Resolved review skills for progressive disclosure. Only a catalog
+    /// (name + description) is inlined in the system prompt; full bodies are
+    /// served on demand by the `read_skill` tool.
+    #[serde(default)]
+    pub skills: Vec<crate::skills::Skill>,
     pub timeout_secs: u64,
+    #[serde(default = "default_shell_timeout_secs")]
+    pub shell_timeout_secs: u64,
+    #[serde(default)]
+    pub shell_env_passthrough: Vec<String>,
     #[serde(default = "default_ambiguity_policy")]
     pub ambiguity_policy: AmbiguityPolicy,
     #[serde(default)]
     pub gating_rules: Vec<GateRule>,
+    #[serde(default = "default_max_iterations")]
+    pub max_iterations: u32,
+    #[serde(default)]
+    pub on_incomplete: OnIncompletePolicy,
+    /// External MCP servers whose tools should be available to the agent.
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
+    /// Preflight checks — MCP tool calls that run before the agent loop.
+    /// Their output is parsed into deterministic Findings and merged with
+    /// the agent's findings for gating.
+    #[serde(default)]
+    pub preflight: Vec<PreflightCheck>,
+}
+
+fn default_max_iterations() -> u32 {
+    10
+}
+
+fn default_max_compactions() -> u32 {
+    3
+}
+
+fn default_findings_ledger() -> bool {
+    true
+}
+
+fn default_shell_timeout_secs() -> u64 {
+    120
 }
 
 fn default_ambiguity_policy() -> AmbiguityPolicy {
@@ -412,6 +488,8 @@ pub struct ExecutionReport {
     pub snapshot_id: Option<uuid::Uuid>,
     #[serde(default)]
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub violations: Vec<RuleViolation>,
 }
 
 /// Context about the CI environment
@@ -440,6 +518,8 @@ pub enum ProviderError {
     NetworkError(#[from] reqwest::Error),
     #[error("JSON error: {0}")]
     JsonError(#[from] serde_json::Error),
+    #[error("Agent response did not match the expected findings schema: {0}")]
+    MalformedFindings(String),
 }
 
 /// Error types for tool operations
@@ -464,6 +544,100 @@ pub enum ConfigError {
     ParseError(String),
     #[error("Validation error: {0}")]
     ValidationError(String),
+}
+
+/// Configuration for a single MCP (Model Context Protocol) server.
+///
+/// Describes how to spawn and communicate with an external MCP server
+/// process over stdio transport.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct McpServerConfig {
+    /// Unique name for this server (used as tool prefix).
+    pub name: String,
+    /// Command to spawn the MCP server process.
+    pub command: String,
+    /// Arguments passed to the command.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Environment variables injected into the server process.
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
+}
+
+/// A preflight check — an MCP tool call that runs *before* the agent loop.
+///
+/// The tool's JSON output is parsed into `Finding` objects and passed
+/// through the gating rule engine alongside agent-produced findings.
+/// A summary is also injected into the agent's context.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PreflightCheck {
+    /// Name of the MCP server (must match an entry in `mcp_servers`).
+    pub mcp_server: String,
+    /// Tool name to call on that server.
+    pub tool: String,
+    /// Arguments to pass to the tool.
+    #[serde(default)]
+    pub args: serde_json::Value,
+    /// Prefix for the auto-generated `rule_id` on each Finding.
+    #[serde(default = "default_preflight_rule_prefix")]
+    pub rule_id_prefix: String,
+    /// JSON field name for severity in each result item.
+    #[serde(default = "default_preflight_severity_field")]
+    pub severity_field: String,
+    /// JSON field name for message text.
+    #[serde(default = "default_preflight_message_field")]
+    pub message_field: String,
+    /// JSON field name for file path.
+    #[serde(default = "default_preflight_file_field")]
+    pub file_field: String,
+    /// JSON field name for line number.
+    #[serde(default = "default_preflight_line_field")]
+    pub line_field: String,
+    /// JSON field name for column number.
+    #[serde(default = "default_preflight_column_field")]
+    pub column_field: String,
+    /// Default severity string when the source item lacks one.
+    #[serde(default = "default_preflight_default_severity")]
+    pub default_severity: String,
+}
+
+fn default_preflight_rule_prefix() -> String {
+    "preflight-".into()
+}
+fn default_preflight_severity_field() -> String {
+    "severity".into()
+}
+fn default_preflight_message_field() -> String {
+    "message".into()
+}
+fn default_preflight_file_field() -> String {
+    "file".into()
+}
+fn default_preflight_line_field() -> String {
+    "line".into()
+}
+fn default_preflight_column_field() -> String {
+    "column".into()
+}
+fn default_preflight_default_severity() -> String {
+    "warning".into()
+}
+
+impl Default for PreflightCheck {
+    fn default() -> Self {
+        Self {
+            mcp_server: String::new(),
+            tool: String::new(),
+            args: serde_json::json!({}),
+            rule_id_prefix: default_preflight_rule_prefix(),
+            severity_field: default_preflight_severity_field(),
+            message_field: default_preflight_message_field(),
+            file_field: default_preflight_file_field(),
+            line_field: default_preflight_line_field(),
+            column_field: default_preflight_column_field(),
+            default_severity: default_preflight_default_severity(),
+        }
+    }
 }
 
 /// Error types for checkpoint operations
@@ -591,12 +765,27 @@ mod tests {
             prompt_template: "Review: {{diff}}".into(),
             tool_allowlist: vec![],
             token_budget: 32000,
+            max_total_tokens: None,
+            auto_compact: false,
+            max_compactions: 3,
+            findings_ledger: true,
+            skills: vec![],
             timeout_secs: 300,
+            shell_timeout_secs: 120,
+            shell_env_passthrough: vec![],
             ambiguity_policy: AmbiguityPolicy::FailClosed,
             gating_rules: vec![],
+            max_iterations: 10,
+            on_incomplete: OnIncompletePolicy::Fail,
+            mcp_servers: vec![],
+            preflight: vec![],
         };
         assert_eq!(contract.ambiguity_policy, AmbiguityPolicy::FailClosed);
         assert!(contract.gating_rules.is_empty());
+        assert_eq!(contract.on_incomplete, OnIncompletePolicy::Fail);
+        assert!(!contract.auto_compact);
+        assert_eq!(contract.max_compactions, 3);
+        assert!(contract.findings_ledger);
     }
 
     #[test]
@@ -613,6 +802,7 @@ mod tests {
             duration_ms: 5000,
             snapshot_id: None,
             errors: vec![],
+            violations: vec![],
         };
         let json = serde_json::to_string(&report).unwrap();
         let deserialized: ExecutionReport = serde_json::from_str(&json).unwrap();

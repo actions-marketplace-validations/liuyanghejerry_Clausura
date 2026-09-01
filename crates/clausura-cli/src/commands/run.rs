@@ -31,6 +31,14 @@ pub struct RunArgs {
     #[arg(long)]
     pub timeout: Option<u64>,
 
+    /// Max agent loop iterations
+    #[arg(long)]
+    pub max_iterations: Option<u32>,
+
+    /// Per-command timeout for shell_exec in seconds
+    #[arg(long)]
+    pub shell_timeout: Option<u64>,
+
     /// Workspace root
     #[arg(long)]
     pub workspace: Option<PathBuf>,
@@ -92,6 +100,8 @@ pub async fn execute(args: RunArgs) -> i32 {
         args.api_key.as_deref(),
         args.token_budget,
         args.timeout,
+        args.max_iterations,
+        args.shell_timeout,
         workspace,
         output,
         args.resume,
@@ -128,7 +138,15 @@ pub async fn execute(args: RunArgs) -> i32 {
             config.task.vendor.effective_base_url()
         );
         eprintln!("  {} {}", "Token budget:".bold(), config.task.token_budget);
+        if let Some(max_total) = config.task.max_total_tokens {
+            eprintln!("  {} {}", "Max total tokens:".bold(), max_total);
+        }
         eprintln!("  {} {}s", "Timeout:".bold(), config.task.timeout_secs);
+        eprintln!(
+            "  {} {}",
+            "Max iterations:".bold(),
+            config.task.max_iterations
+        );
         eprintln!(
             "  {} {}",
             "Gating rules:".bold(),

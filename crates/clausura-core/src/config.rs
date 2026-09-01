@@ -8,7 +8,8 @@
 /// The API key is NEVER read from the YAML file — it must come from
 /// a CLI flag or the `CLAUSURA_API_KEY` environment variable.
 use crate::types::{
-    AmbiguityPolicy, ConfigError, GateAction, GateRule, Severity, TaskContract, VendorConfig,
+    AmbiguityPolicy, ConfigError, GateAction, GateRule, OnIncompletePolicy, Severity, TaskContract,
+    VendorConfig,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -60,6 +61,8 @@ struct YamlTaskConfig {
     #[serde(default)]
     description: String,
     #[serde(default)]
+    skill_prompts: Vec<String>,
+    #[serde(default)]
     model: String,
     #[serde(default)]
     vendor: String,
@@ -69,12 +72,32 @@ struct YamlTaskConfig {
     tool_allowlist: Vec<String>,
     #[serde(default = "default_token_budget")]
     token_budget: u64,
+    #[serde(default)]
+    max_total_tokens: Option<u64>,
+    #[serde(default)]
+    auto_compact: bool,
+    #[serde(default = "default_max_compactions")]
+    max_compactions: u32,
+    #[serde(default = "default_findings_ledger")]
+    findings_ledger: bool,
     #[serde(default = "default_timeout")]
     timeout_secs: u64,
+    #[serde(default = "default_shell_timeout")]
+    shell_timeout_secs: u64,
+    #[serde(default)]
+    shell_env_passthrough: Vec<String>,
     #[serde(default = "default_ambiguity")]
     ambiguity_policy: String,
     #[serde(default)]
     gating: Vec<YamlGateRule>,
+    #[serde(default = "default_max_iterations")]
+    max_iterations: u32,
+    #[serde(default = "default_on_incomplete")]
+    on_incomplete: String,
+    #[serde(default)]
+    mcp_servers: Vec<YamlMcpServerConfig>,
+    #[serde(default)]
+    preflight: Vec<YamlPreflightCheck>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,6 +107,38 @@ struct YamlGateRule {
     min_severity: String,
     max_findings: u32,
     action: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct YamlMcpServerConfig {
+    name: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: std::collections::HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YamlPreflightCheck {
+    mcp_server: String,
+    tool: String,
+    #[serde(default)]
+    args: serde_json::Value,
+    #[serde(default)]
+    rule_id_prefix: Option<String>,
+    #[serde(default)]
+    severity_field: Option<String>,
+    #[serde(default)]
+    message_field: Option<String>,
+    #[serde(default)]
+    file_field: Option<String>,
+    #[serde(default)]
+    line_field: Option<String>,
+    #[serde(default)]
+    column_field: Option<String>,
+    #[serde(default)]
+    default_severity: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -102,8 +157,28 @@ fn default_timeout() -> u64 {
     300
 }
 
+fn default_shell_timeout() -> u64 {
+    120
+}
+
+fn default_max_iterations() -> u32 {
+    10
+}
+
+fn default_max_compactions() -> u32 {
+    3
+}
+
+fn default_findings_ledger() -> bool {
+    true
+}
+
 fn default_ambiguity() -> String {
     "fail_closed".to_string()
+}
+
+fn default_on_incomplete() -> String {
+    "fail".to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -129,6 +204,14 @@ fn parse_gate_action(s: &str) -> GateAction {
     }
 }
 
+fn parse_on_incomplete(s: &str) -> OnIncompletePolicy {
+    match s.to_lowercase().as_str() {
+        "pass" => OnIncompletePolicy::Pass,
+        // Unknown values fail closed, matching the default.
+        _ => OnIncompletePolicy::Fail,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Validation
 // ---------------------------------------------------------------------------
@@ -136,6 +219,12 @@ fn parse_gate_action(s: &str) -> GateAction {
 fn validate_yaml(yaml: &YamlConfig) -> Result<(), ConfigError> {
     if yaml.version.is_empty() {
         return Err(ConfigError::ValidationError("version is required".into()));
+    }
+    if yaml.version != "1" {
+        return Err(ConfigError::ValidationError(format!(
+            "Unsupported schema version '{}'. Expected '1'",
+            yaml.version
+        )));
     }
     if yaml.task.model.is_empty() && std::env::var("CLAUSURA_MODEL").is_err() {
         return Err(ConfigError::ValidationError(
@@ -147,10 +236,32 @@ fn validate_yaml(yaml: &YamlConfig) -> Result<(), ConfigError> {
             "task.token_budget must be > 0".into(),
         ));
     }
+    if yaml.task.max_total_tokens == Some(0) {
+        return Err(ConfigError::ValidationError(
+            "task.max_total_tokens must be > 0 when set".into(),
+        ));
+    }
     if yaml.task.timeout_secs == 0 {
         return Err(ConfigError::ValidationError(
             "task.timeout_secs must be > 0".into(),
         ));
+    }
+    // Validate MCP server names are non-empty and unique.
+    {
+        let mut seen = std::collections::HashSet::new();
+        for s in &yaml.task.mcp_servers {
+            if s.name.is_empty() {
+                return Err(ConfigError::ValidationError(
+                    "mcp_servers: name must be non-empty".into(),
+                ));
+            }
+            if !seen.insert(&s.name) {
+                return Err(ConfigError::ValidationError(format!(
+                    "Duplicate MCP server name: '{}'",
+                    s.name
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -190,6 +301,8 @@ impl Config {
         cli_api_key: Option<&str>,
         cli_token_budget: Option<u64>,
         cli_timeout: Option<u64>,
+        cli_max_iterations: Option<u32>,
+        cli_shell_timeout: Option<u64>,
         workspace: PathBuf,
         output: PathBuf,
         resume: bool,
@@ -213,51 +326,89 @@ impl Config {
                 YamlTaskConfig {
                     name: "default".into(),
                     description: String::new(),
+                    skill_prompts: vec![],
                     model: String::new(),
                     vendor: String::new(),
                     prompt_template: default_prompt(),
                     tool_allowlist: vec![],
                     token_budget: default_token_budget(),
+                    max_total_tokens: None,
+                    auto_compact: false,
+                    max_compactions: default_max_compactions(),
+                    findings_ledger: default_findings_ledger(),
                     timeout_secs: default_timeout(),
+                    shell_timeout_secs: default_shell_timeout(),
+                    shell_env_passthrough: vec![],
                     ambiguity_policy: default_ambiguity(),
                     gating: vec![],
+                    max_iterations: default_max_iterations(),
+                    on_incomplete: default_on_incomplete(),
+                    mcp_servers: vec![],
+                    preflight: vec![],
                 },
                 None,
             )
         };
 
-        // ---- Layer 2: CLI + environment variable overrides ----
-        let model = cli_model
-            .map(|m| m.to_string())
-            .or_else(|| std::env::var("CLAUSURA_MODEL").ok())
+        // ---- Layer 2: Environment variable + CLI overrides ----
+        let model = std::env::var("CLAUSURA_MODEL")
+            .ok()
+            .or_else(|| cli_model.map(|m| m.to_string()))
             .unwrap_or_else(|| yaml_task.model.clone());
 
-        let vendor_input = cli_vendor
-            .map(|v| v.to_string())
-            .or_else(|| std::env::var("CLAUSURA_VENDOR").ok())
+        let vendor_input = std::env::var("CLAUSURA_VENDOR")
+            .ok()
+            .or_else(|| cli_vendor.map(|v| v.to_string()))
             .unwrap_or_else(|| yaml_task.vendor.clone());
         let vendor = VendorConfig::from_name(&vendor_input);
 
-        let token_budget = cli_token_budget
-            .or_else(|| {
-                std::env::var("CLAUSURA_TOKEN_BUDGET")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-            })
+        let token_budget = std::env::var("CLAUSURA_TOKEN_BUDGET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .or(cli_token_budget)
             .unwrap_or(yaml_task.token_budget);
 
-        let timeout = cli_timeout
-            .or_else(|| {
-                std::env::var("CLAUSURA_TIMEOUT")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-            })
+        let max_total_tokens = std::env::var("CLAUSURA_MAX_TOTAL_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .or(yaml_task.max_total_tokens);
+
+        // Auto-compact: summarize dropped messages instead of bare truncation.
+        let auto_compact = match std::env::var("CLAUSURA_AUTO_COMPACT") {
+            Ok(v) => matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+            Err(_) => yaml_task.auto_compact,
+        };
+        let max_compactions = std::env::var("CLAUSURA_MAX_COMPACTIONS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(yaml_task.max_compactions);
+        let findings_ledger = match std::env::var("CLAUSURA_FINDINGS_LEDGER") {
+            Ok(v) => matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+            Err(_) => yaml_task.findings_ledger,
+        };
+
+        let timeout = std::env::var("CLAUSURA_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .or(cli_timeout)
             .unwrap_or(yaml_task.timeout_secs);
 
+        let max_iterations = std::env::var("CLAUSURA_MAX_ITERATIONS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .or(cli_max_iterations)
+            .unwrap_or(yaml_task.max_iterations);
+
+        let shell_timeout = std::env::var("CLAUSURA_SHELL_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .or(cli_shell_timeout)
+            .unwrap_or(yaml_task.shell_timeout_secs);
+
         // ---- Layer 3: Environment variable overrides ----
-        let api_key = cli_api_key
-            .map(|s| s.to_string())
-            .or_else(|| std::env::var("CLAUSURA_API_KEY").ok());
+        let api_key = std::env::var("CLAUSURA_API_KEY")
+            .ok()
+            .or_else(|| cli_api_key.map(|s| s.to_string()));
 
         let ambiguity_str =
             std::env::var("CLAUSURA_AMBIGUITY_POLICY").unwrap_or(yaml_task.ambiguity_policy);
@@ -266,6 +417,10 @@ impl Config {
             "proceed_with_caution" => AmbiguityPolicy::ProceedWithCaution,
             _ => AmbiguityPolicy::FailClosed,
         };
+
+        let on_incomplete_str =
+            std::env::var("CLAUSURA_ON_INCOMPLETE").unwrap_or(yaml_task.on_incomplete);
+        let on_incomplete = parse_on_incomplete(&on_incomplete_str);
 
         let gating_rules = yaml_task
             .gating
@@ -279,6 +434,26 @@ impl Config {
             })
             .collect();
 
+        // ---- Resolve skill prompts (progressive disclosure) ----
+        // Only a catalog (name + description) is inlined into the system
+        // prompt; skill bodies are served on demand by the `read_skill` tool.
+        let (prompt_template, skills) = if yaml_task.skill_prompts.is_empty() {
+            (yaml_task.prompt_template, Vec::new())
+        } else {
+            let resolved = crate::skills::resolve_skills(&yaml_task.skill_prompts, &workspace)?;
+            let catalog = crate::skills::build_skill_catalog(&resolved);
+            let mut parts = Vec::new();
+            if !catalog.is_empty() {
+                parts.push(catalog);
+            }
+            let has_user_template = !yaml_task.prompt_template.is_empty()
+                && yaml_task.prompt_template != "{{task_description}}";
+            if has_user_template {
+                parts.push(yaml_task.prompt_template);
+            }
+            (parts.join("\n"), resolved)
+        };
+
         Ok(Config {
             config_path,
             task: TaskContract {
@@ -287,12 +462,50 @@ impl Config {
                 description: yaml_task.description,
                 model,
                 vendor,
-                prompt_template: yaml_task.prompt_template,
+                prompt_template,
                 tool_allowlist: yaml_task.tool_allowlist,
                 token_budget,
+                max_total_tokens,
+                auto_compact,
+                max_compactions,
+                findings_ledger,
+                skills,
                 timeout_secs: timeout,
+                shell_timeout_secs: shell_timeout,
+                shell_env_passthrough: yaml_task.shell_env_passthrough,
                 ambiguity_policy,
                 gating_rules,
+                max_iterations,
+                on_incomplete,
+                mcp_servers: yaml_task
+                    .mcp_servers
+                    .into_iter()
+                    .map(|s| crate::types::McpServerConfig {
+                        name: s.name,
+                        command: s.command,
+                        args: s.args,
+                        env: s.env,
+                    })
+                    .collect(),
+                preflight: yaml_task
+                    .preflight
+                    .into_iter()
+                    .map(|p| {
+                        let d = crate::types::PreflightCheck::default();
+                        crate::types::PreflightCheck {
+                            mcp_server: p.mcp_server,
+                            tool: p.tool,
+                            args: p.args,
+                            rule_id_prefix: p.rule_id_prefix.unwrap_or(d.rule_id_prefix),
+                            severity_field: p.severity_field.unwrap_or(d.severity_field),
+                            message_field: p.message_field.unwrap_or(d.message_field),
+                            file_field: p.file_field.unwrap_or(d.file_field),
+                            line_field: p.line_field.unwrap_or(d.line_field),
+                            column_field: p.column_field.unwrap_or(d.column_field),
+                            default_severity: p.default_severity.unwrap_or(d.default_severity),
+                        }
+                    })
+                    .collect(),
             },
             api_key,
             workspace,
@@ -310,8 +523,12 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::VendorType;
     use std::io::Write;
+    use std::sync::Mutex;
     use tempfile::NamedTempFile;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn write_yaml(content: &str) -> NamedTempFile {
         let mut file = NamedTempFile::new().unwrap();
@@ -321,6 +538,8 @@ mod tests {
 
     #[test]
     fn test_valid_config_with_gating() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
         let yaml = r#"
 version: "1"
 task:
@@ -346,6 +565,8 @@ task:
             None,
             None,
             None,
+            None,
+            None,
             std::env::current_dir().unwrap(),
             "output.sarif".into(),
             false,
@@ -366,6 +587,7 @@ task:
 
     #[test]
     fn test_cli_overrides_model() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let yaml = r#"
 version: "1"
 task:
@@ -384,6 +606,8 @@ task:
             None,
             Some(32000), // CLI overrides token budget
             None,
+            None,
+            None,
             std::env::current_dir().unwrap(),
             "output.sarif".into(),
             false,
@@ -398,9 +622,119 @@ task:
     }
 
     #[test]
+    fn test_env_overrides_cli_model() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        unsafe { std::env::set_var("CLAUSURA_MODEL", "claude-sonnet") };
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-3.5-turbo
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            Some("gpt-4o"), // CLI model — env should override this
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.model, "claude-sonnet"); // env wins over CLI
+        unsafe { std::env::remove_var("CLAUSURA_MODEL") };
+    }
+
+    #[test]
+    fn test_env_overrides_cli_all_fields() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        unsafe {
+            std::env::set_var("CLAUSURA_MODEL", "env-model");
+            std::env::set_var("CLAUSURA_VENDOR", "deepseek");
+            std::env::set_var("CLAUSURA_TOKEN_BUDGET", "99000");
+            std::env::set_var("CLAUSURA_TIMEOUT", "600");
+            std::env::set_var("CLAUSURA_API_KEY", "sk-env-key");
+        }
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: yaml-model
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            Some("cli-model"),
+            Some("ollama"),
+            Some("sk-cli-key"),
+            Some(16000),
+            None,
+            Some(120),
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.model, "env-model");
+        assert!(matches!(
+            config.task.vendor.vendor_type,
+            VendorType::OpenAiCompatible
+        ));
+        assert_eq!(config.task.token_budget, 99000);
+        assert_eq!(config.task.timeout_secs, 600);
+        assert_eq!(config.api_key, Some("sk-env-key".to_string()));
+        unsafe {
+            std::env::remove_var("CLAUSURA_MODEL");
+            std::env::remove_var("CLAUSURA_VENDOR");
+            std::env::remove_var("CLAUSURA_TOKEN_BUDGET");
+            std::env::remove_var("CLAUSURA_TIMEOUT");
+            std::env::remove_var("CLAUSURA_API_KEY");
+        }
+    }
+
+    fn clean_env_vars() {
+        unsafe {
+            std::env::remove_var("CLAUSURA_API_KEY");
+            std::env::remove_var("CLAUSURA_MODEL");
+            std::env::remove_var("CLAUSURA_VENDOR");
+            std::env::remove_var("CLAUSURA_TOKEN_BUDGET");
+            std::env::remove_var("CLAUSURA_MAX_TOTAL_TOKENS");
+            std::env::remove_var("CLAUSURA_TIMEOUT");
+            std::env::remove_var("CLAUSURA_AMBIGUITY_POLICY");
+            std::env::remove_var("CLAUSURA_ON_INCOMPLETE");
+            std::env::remove_var("CLAUSURA_SHELL_TIMEOUT");
+            std::env::remove_var("CLAUSURA_AUTO_COMPACT");
+            std::env::remove_var("CLAUSURA_MAX_COMPACTIONS");
+            std::env::remove_var("CLAUSURA_FINDINGS_LEDGER");
+        }
+    }
+
+    #[test]
     fn test_env_override_api_key() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
         unsafe { std::env::set_var("CLAUSURA_API_KEY", "sk-test-key") };
         let config = Config::load(
+            None,
+            None,
             None,
             None,
             None,
@@ -419,6 +753,8 @@ task:
 
     #[test]
     fn test_valid_config_minimal() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
         let yaml = r#"
 version: "1"
 task:
@@ -432,6 +768,8 @@ task:
         let file = write_yaml(yaml);
         let config = Config::load(
             Some(file.path()),
+            None,
+            None,
             None,
             None,
             None,
@@ -456,6 +794,8 @@ task:
 
     #[test]
     fn test_missing_model_is_error() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
         let yaml = r#"
 version: "1"
 task:
@@ -469,6 +809,8 @@ task:
         // CLAUSURA_MODEL is also not set
         let result = Config::load(
             Some(file.path()),
+            None,
+            None,
             None,
             None,
             None,
@@ -509,6 +851,8 @@ task:
             None,
             None,
             None,
+            None,
+            None,
             std::env::current_dir().unwrap(),
             "output.sarif".into(),
             false,
@@ -537,6 +881,8 @@ task:
             None,
             None,
             None,
+            None,
+            None,
             std::env::current_dir().unwrap(),
             "output.sarif".into(),
             false,
@@ -546,13 +892,19 @@ task:
     }
 
     #[test]
-    fn test_cli_api_key_takes_precedence_over_env() {
-        unsafe { std::env::set_var("CLAUSURA_API_KEY", "sk-env-key") };
+    fn test_env_api_key_takes_precedence_over_cli() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        unsafe {
+            std::env::set_var("CLAUSURA_API_KEY", "sk-env-key");
+        };
         let config = Config::load(
             None,
             None,
             None,
             Some("sk-cli-key"),
+            None,
+            None,
             None,
             None,
             std::env::current_dir().unwrap(),
@@ -561,7 +913,7 @@ task:
             LogFormat::Json,
         )
         .unwrap();
-        assert_eq!(config.api_key, Some("sk-cli-key".to_string()));
+        assert_eq!(config.api_key, Some("sk-env-key".to_string()));
         unsafe { std::env::remove_var("CLAUSURA_API_KEY") };
     }
 
@@ -585,6 +937,591 @@ task:
             None,
             None,
             None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_max_iterations_from_yaml() {
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  max_iterations: 5
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.max_iterations, 5);
+    }
+
+    #[test]
+    fn test_max_iterations_default_is_10() {
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.max_iterations, 10);
+    }
+
+    #[test]
+    fn test_on_incomplete_default_is_fail() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.on_incomplete, OnIncompletePolicy::Fail);
+    }
+
+    #[test]
+    fn test_on_incomplete_pass_from_yaml() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+  on_incomplete: pass
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.on_incomplete, OnIncompletePolicy::Pass);
+    }
+
+    #[test]
+    fn test_on_incomplete_unknown_value_fails_closed() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+  on_incomplete: banana
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.on_incomplete, OnIncompletePolicy::Fail);
+    }
+
+    #[test]
+    fn test_on_incomplete_env_overrides_yaml() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        unsafe { std::env::set_var("CLAUSURA_ON_INCOMPLETE", "pass") };
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+  on_incomplete: fail
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.on_incomplete, OnIncompletePolicy::Pass);
+        unsafe { std::env::remove_var("CLAUSURA_ON_INCOMPLETE") };
+    }
+
+    #[test]
+    fn test_auto_compact_defaults_off() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert!(
+            !config.task.auto_compact,
+            "auto_compact must default to off"
+        );
+        assert_eq!(config.task.max_compactions, 3);
+    }
+
+    #[test]
+    fn test_auto_compact_from_yaml() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+  auto_compact: true
+  max_compactions: 5
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert!(config.task.auto_compact);
+        assert_eq!(config.task.max_compactions, 5);
+    }
+
+    #[test]
+    fn test_auto_compact_env_overrides_yaml() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        unsafe {
+            std::env::set_var("CLAUSURA_AUTO_COMPACT", "true");
+            std::env::set_var("CLAUSURA_MAX_COMPACTIONS", "7");
+        };
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+  auto_compact: false
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert!(config.task.auto_compact, "env must override YAML");
+        assert_eq!(config.task.max_compactions, 7);
+        unsafe {
+            std::env::remove_var("CLAUSURA_AUTO_COMPACT");
+            std::env::remove_var("CLAUSURA_MAX_COMPACTIONS");
+        }
+    }
+
+    #[test]
+    fn test_auto_compact_env_false_strings() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        for val in ["0", "false", "no", "off"] {
+            unsafe { std::env::set_var("CLAUSURA_AUTO_COMPACT", val) };
+            let config = Config::load(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                std::env::current_dir().unwrap(),
+                "output.sarif".into(),
+                false,
+                LogFormat::Json,
+            )
+            .unwrap();
+            assert!(!config.task.auto_compact, "{val} must parse as false");
+        }
+        unsafe { std::env::remove_var("CLAUSURA_AUTO_COMPACT") };
+    }
+
+    #[test]
+    fn test_findings_ledger_defaults_true() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert!(
+            config.task.findings_ledger,
+            "findings_ledger must default to true"
+        );
+    }
+
+    #[test]
+    fn test_findings_ledger_from_yaml() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+  findings_ledger: false
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert!(!config.task.findings_ledger);
+    }
+
+    #[test]
+    fn test_findings_ledger_env_overrides_yaml() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        unsafe { std::env::set_var("CLAUSURA_FINDINGS_LEDGER", "false") };
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert!(!config.task.findings_ledger, "env must override default");
+        unsafe { std::env::remove_var("CLAUSURA_FINDINGS_LEDGER") };
+    }
+
+    #[test]
+    fn test_max_total_tokens_from_yaml() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  max_total_tokens: 200000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.max_total_tokens, Some(200000));
+    }
+
+    #[test]
+    fn test_max_total_tokens_defaults_to_none() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.max_total_tokens, None);
+    }
+
+    #[test]
+    fn test_max_total_tokens_env_overrides_yaml() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        unsafe { std::env::set_var("CLAUSURA_MAX_TOTAL_TOKENS", "500000") };
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  max_total_tokens: 200000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.max_total_tokens, Some(500000));
+        unsafe { std::env::remove_var("CLAUSURA_MAX_TOTAL_TOKENS") };
+    }
+
+    #[test]
+    fn test_zero_max_total_tokens_is_error() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  max_total_tokens: 0
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let result = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
             std::env::current_dir().unwrap(),
             "output.sarif".into(),
             false,
@@ -602,6 +1539,8 @@ task:
             Some("sk-test"),
             Some(16000),
             Some(120),
+            None,
+            None,
             std::env::current_dir().unwrap(),
             "output.sarif".into(),
             false,
@@ -653,6 +1592,8 @@ task:
             None,
             None,
             None,
+            None,
+            None,
             std::env::current_dir().unwrap(),
             "output.sarif".into(),
             false,
@@ -697,6 +1638,8 @@ task:
             None,
             None,
             None,
+            None,
+            None,
             std::env::current_dir().unwrap(),
             "output.sarif".into(),
             false,
@@ -704,5 +1647,606 @@ task:
         )
         .unwrap();
         assert_eq!(config.config_path, Some(file.path().to_path_buf()));
+    }
+
+    #[test]
+    fn test_shell_config_defaults() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.shell_timeout_secs, 120);
+        assert!(config.task.shell_env_passthrough.is_empty());
+    }
+
+    #[test]
+    fn test_shell_config_from_yaml() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  shell_timeout_secs: 30
+  shell_env_passthrough:
+    - HTTP_PROXY
+    - CARGO_NET_GIT_FETCH_WITH_CLI
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.shell_timeout_secs, 30);
+        assert_eq!(
+            config.task.shell_env_passthrough,
+            vec![
+                "HTTP_PROXY".to_string(),
+                "CARGO_NET_GIT_FETCH_WITH_CLI".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn test_shell_timeout_env_overrides_cli_and_yaml() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        unsafe { std::env::set_var("CLAUSURA_SHELL_TIMEOUT", "45") };
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  shell_timeout_secs: 30
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(90), // CLI flag — env should override this
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.shell_timeout_secs, 45); // env wins over CLI
+        unsafe { std::env::remove_var("CLAUSURA_SHELL_TIMEOUT") };
+    }
+
+    #[test]
+    fn test_shell_timeout_cli_overrides_yaml() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  shell_timeout_secs: 30
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(90),
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.shell_timeout_secs, 90); // CLI wins over YAML
+    }
+
+    // -- skill_prompts tests ----------------------------------------------
+
+    #[test]
+    fn test_skill_prompts_empty_default() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        // No skill_prompts in YAML → prompt_template unchanged.
+        assert_eq!(config.task.prompt_template, "{{task_description}}");
+    }
+
+    #[test]
+    fn test_skill_prompts_local_file() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let skill_path = tmp.path().join("my-check.md");
+        std::fs::write(&skill_path, "# Check for bugs").unwrap();
+
+        let yaml = format!(
+            r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+  skill_prompts:
+    - '{}'
+"#,
+            skill_path.to_string_lossy()
+        );
+        let file = write_yaml(&yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            tmp.path().to_path_buf(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert!(
+            config
+                .task
+                .prompt_template
+                .contains("Available review skills"),
+            "catalog should be injected, got: {}",
+            config.task.prompt_template
+        );
+        assert!(config
+            .task
+            .prompt_template
+            .contains("- my-check — Check for bugs"));
+        // Progressive disclosure: the body itself is NOT inlined.
+        assert!(!config.task.prompt_template.contains("# Check for bugs"));
+        assert!(!config.task.prompt_template.contains("{{task_description}}"));
+        assert_eq!(config.task.skills.len(), 1);
+        assert_eq!(config.task.skills[0].name, "my-check");
+        assert_eq!(config.task.skills[0].body, "# Check for bugs");
+    }
+
+    #[test]
+    fn test_skill_prompts_named_skill() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let skill_dir = tmp
+            .path()
+            .join(".clausura")
+            .join("skills")
+            .join("team")
+            .join("vue-check");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: vue-check\n---\n# Vue best practices",
+        )
+        .unwrap();
+
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+  skill_prompts:
+    - team/vue-check
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            tmp.path().to_path_buf(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert!(config.task.prompt_template.contains("- vue-check"));
+        // Body served by read_skill, not inlined into the system prompt.
+        assert!(!config.task.prompt_template.contains("# Vue best practices"));
+        assert_eq!(config.task.skills.len(), 1);
+        assert_eq!(config.task.skills[0].name, "vue-check");
+        assert_eq!(config.task.skills[0].body, "# Vue best practices");
+    }
+
+    #[test]
+    fn test_skill_prompts_with_user_template() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("check.md"), "Skill body").unwrap();
+
+        let yaml = format!(
+            r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+  skill_prompts:
+    - '{}'
+  prompt_template: "User extra check."
+"#,
+            tmp.path().join("check.md").to_string_lossy()
+        );
+        let file = write_yaml(&yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            tmp.path().to_path_buf(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert!(config.task.prompt_template.contains("read_skill"));
+        assert!(config.task.prompt_template.contains("User extra check."));
+        assert_eq!(config.task.skills.len(), 1);
+        assert_eq!(config.task.skills[0].body, "Skill body");
+    }
+
+    #[test]
+    fn test_skill_prompts_not_found_is_error() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+  skill_prompts:
+    - nonexistent/skill
+"#;
+        let file = write_yaml(yaml);
+        let result = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        );
+        assert!(result.is_err());
+    }
+
+    // ── MCP config tests ────────────────────────────────────────────────────
+
+    #[test]
+    fn test_mcp_config_parsing() {
+        let yaml = r#"
+version: "1"
+task:
+  name: mcp-test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+  mcp_servers:
+    - name: github
+      command: npx
+      args: ["-y", "@anthropic/mcp-server-github"]
+      env:
+        GITHUB_TOKEN: "${GITHUB_TOKEN}"
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.mcp_servers.len(), 1);
+        assert_eq!(config.task.mcp_servers[0].name, "github");
+        assert_eq!(config.task.mcp_servers[0].command, "npx");
+        assert_eq!(
+            config.task.mcp_servers[0].args,
+            vec!["-y", "@anthropic/mcp-server-github"]
+        );
+        assert_eq!(
+            config.task.mcp_servers[0].env.get("GITHUB_TOKEN"),
+            Some(&"${GITHUB_TOKEN}".to_string())
+        );
+    }
+
+    #[test]
+    fn test_mcp_empty_name_is_error() {
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+  mcp_servers:
+    - name: ""
+      command: npx
+"#;
+        let file = write_yaml(yaml);
+        let result = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        );
+        assert!(result.is_err());
+        let err_msg = format!("{}", result.unwrap_err());
+        assert!(err_msg.contains("name must be non-empty"), "got: {err_msg}");
+    }
+
+    #[test]
+    fn test_mcp_duplicate_name_is_error() {
+        let yaml = r#"
+version: "1"
+task:
+  name: test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+  mcp_servers:
+    - name: dup
+      command: npx
+    - name: dup
+      command: node
+"#;
+        let file = write_yaml(yaml);
+        let result = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        );
+        assert!(result.is_err());
+        let err_msg = format!("{}", result.unwrap_err());
+        assert!(err_msg.contains("Duplicate"), "got: {err_msg}");
+    }
+
+    #[test]
+    fn test_preflight_config_parsing() {
+        let yaml = r#"
+version: "1"
+task:
+  name: preflight-test
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+  mcp_servers:
+    - name: diag
+      command: agent-lsp
+  preflight:
+    - mcp_server: diag
+      tool: get_diagnostics
+      args:
+        path: "."
+      rule_id_prefix: "lsp-"
+      severity_field: "severity"
+      message_field: "message"
+      file_field: "file"
+      line_field: "line"
+      default_severity: "warning"
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.preflight.len(), 1);
+        let check = &config.task.preflight[0];
+        assert_eq!(check.mcp_server, "diag");
+        assert_eq!(check.tool, "get_diagnostics");
+        assert_eq!(check.rule_id_prefix, "lsp-");
+        assert_eq!(check.severity_field, "severity");
+        assert_eq!(check.message_field, "message");
+        assert_eq!(check.file_field, "file");
+        assert_eq!(check.line_field, "line");
+        assert_eq!(check.default_severity, "warning");
+    }
+
+    #[test]
+    fn test_preflight_config_defaults() {
+        let yaml = r#"
+version: "1"
+task:
+  name: preflight-min
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  timeout_secs: 60
+  ambiguity_policy: fail_closed
+  mcp_servers:
+    - name: diag
+      command: agent-lsp
+  preflight:
+    - mcp_server: diag
+      tool: get_diagnostics
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert_eq!(config.task.preflight.len(), 1);
+        let check = &config.task.preflight[0];
+        assert_eq!(check.mcp_server, "diag");
+        assert_eq!(check.tool, "get_diagnostics");
+        // All field mappings should use defaults
+        assert_eq!(check.rule_id_prefix, "preflight-");
+        assert_eq!(check.severity_field, "severity");
+        assert_eq!(check.message_field, "message");
+        assert_eq!(check.file_field, "file");
+        assert_eq!(check.default_severity, "warning");
     }
 }

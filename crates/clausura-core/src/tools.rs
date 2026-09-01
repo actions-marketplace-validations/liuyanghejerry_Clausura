@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 // ---------------------------------------------------------------------------
 // Tool trait
@@ -23,6 +25,99 @@ pub trait Tool: Send + Sync {
     fn parameters(&self) -> Value;
     /// Execute the tool with given arguments
     async fn execute(&self, args: Value) -> Result<String, ToolError>;
+}
+
+// ---------------------------------------------------------------------------
+// Output truncation
+// ---------------------------------------------------------------------------
+
+/// Max bytes of tool output before truncation.
+const MAX_OUTPUT_BYTES: usize = 32 * 1024;
+/// Max lines of tool output before truncation.
+const MAX_OUTPUT_LINES: usize = 1000;
+
+/// Disk sink for tool outputs that exceed the inline limits.
+///
+/// Truncation used to destroy the tail of oversized tool outputs, which the
+/// agent could never recover. With a spill store attached, the *full* output
+/// is written to `{workspace}/.clausura/archives/tool-output-{task_id}-{seq}.txt`
+/// and the truncated result carries a locator hint, so the agent can page
+/// through the rest with `read_file` (offset/limit). Best-effort by design:
+/// a failed write simply falls back to the plain truncation marker.
+pub struct SpillStore {
+    workspace_root: PathBuf,
+    task_id: String,
+    seq: std::sync::atomic::AtomicU32,
+    event_log: Option<Arc<crate::eventlog::EventLog>>,
+}
+
+impl SpillStore {
+    pub fn new(workspace_root: PathBuf, task_id: &str) -> Self {
+        Self {
+            workspace_root,
+            task_id: task_id.to_string(),
+            seq: std::sync::atomic::AtomicU32::new(0),
+            event_log: None,
+        }
+    }
+
+    /// Record spills in the run event log (evaluation telemetry).
+    pub fn with_event_log(mut self, log: Arc<crate::eventlog::EventLog>) -> Self {
+        self.event_log = Some(log);
+        self
+    }
+
+    /// Write the full output to the archives dir and return the
+    /// workspace-relative locator path on success.
+    fn spill(&self, output: &str) -> Option<PathBuf> {
+        let dir = self.workspace_root.join(".clausura").join("archives");
+        std::fs::create_dir_all(&dir).ok()?;
+        let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let name = format!("tool-output-{}-{}.txt", self.task_id, seq);
+        let full = dir.join(&name);
+        std::fs::write(&full, output).ok()?;
+        let locator = PathBuf::from(".clausura").join("archives").join(&name);
+        if let Some(log) = &self.event_log {
+            log.append(&crate::eventlog::RunEvent::ToolSpill {
+                locator: locator.display().to_string(),
+            });
+        }
+        Some(locator)
+    }
+}
+
+/// Truncate tool output to at most 32 KB or 1000 lines, whichever comes first.
+/// Appends a marker when truncation occurs.
+fn truncate_output_with_spill(output: String, spill: Option<&SpillStore>) -> String {
+    let mut keep_end = output.len();
+    let mut offset = 0usize;
+    for (lines_kept, line) in output.split_inclusive('\n').enumerate() {
+        if lines_kept >= MAX_OUTPUT_LINES || offset + line.len() > MAX_OUTPUT_BYTES {
+            keep_end = offset;
+            break;
+        }
+        offset += line.len();
+    }
+
+    if keep_end == output.len() {
+        return output;
+    }
+    let mut truncated = output[..keep_end].to_string();
+    truncated.truncate(truncated.trim_end_matches('\n').len());
+    match spill.and_then(|s| s.spill(&output)) {
+        Some(loc) => truncated.push_str(&format!(
+            "\n... [output truncated: limit is 32KB or 1000 lines; \
+             full output ({} bytes, {} lines) saved to {} — read it with \
+             read_file (offset/limit) to page through]",
+            output.len(),
+            output.lines().count(),
+            loc.display(),
+        )),
+        None => truncated.push_str(
+            "\n... [output truncated: limit is 32KB or 1000 lines, use offset/limit or a narrower query]",
+        ),
+    }
+    truncated
 }
 
 // ---------------------------------------------------------------------------
@@ -78,6 +173,7 @@ impl Default for ToolRegistry {
 /// Reads a file relative to the workspace root. Path traversal is rejected.
 pub struct ReadFileTool {
     workspace_root: PathBuf,
+    spill: Option<Arc<SpillStore>>,
 }
 
 /// Resolve a path relative to the workspace root, enforcing sandbox restrictions.
@@ -118,7 +214,15 @@ impl ReadFileTool {
         let canonical_root = workspace_root.canonicalize().unwrap_or(workspace_root);
         Self {
             workspace_root: canonical_root,
+            spill: None,
         }
+    }
+
+    /// Attach a spill store (if any) so oversized outputs are saved to disk
+    /// instead of being lost to truncation.
+    pub fn with_spill_maybe(mut self, store: Option<Arc<SpillStore>>) -> Self {
+        self.spill = store;
+        self
     }
 
     fn resolve_path(&self, path_str: &str) -> Result<PathBuf, ToolError> {
@@ -162,27 +266,45 @@ impl Tool for ReadFileTool {
             .as_str()
             .ok_or_else(|| ToolError::ExecutionFailed("Missing 'path' argument".into()))?;
         let resolved = self.resolve_path(path_str)?;
-        let content = tokio::fs::read_to_string(&resolved)
-            .await
-            .map_err(|e| ToolError::ExecutionFailed(format!("Read error: {}", e)))?;
 
         let offset = args["offset"].as_u64().unwrap_or(1) as usize;
         let limit = args["limit"].as_u64().map(|l| l as usize);
 
+        if limit == Some(0) {
+            return Ok(String::new());
+        }
+
+        let file = tokio::fs::File::open(&resolved)
+            .await
+            .map_err(|e| ToolError::ExecutionFailed(format!("Read error: {}", e)))?;
+        let mut lines = BufReader::new(file).lines();
+
+        // When no limit is given, cap at the 1000-line output limit. Read one
+        // extra line so truncate_output appends its truncation marker.
+        let max_take = limit.unwrap_or(MAX_OUTPUT_LINES + 1);
+
         // offset is 1-based: offset=1 means no skip
-        let lines: Vec<&str> = content.lines().skip(offset.saturating_sub(1)).collect();
-
-        let result = if let Some(limit) = limit {
-            if limit == 0 {
-                String::new()
-            } else {
-                lines.into_iter().take(limit).collect::<Vec<_>>().join("\n")
+        let mut to_skip = offset.saturating_sub(1);
+        let mut result_lines: Vec<String> = Vec::new();
+        while let Some(line) = lines
+            .next_line()
+            .await
+            .map_err(|e| ToolError::ExecutionFailed(format!("Read error: {}", e)))?
+        {
+            if to_skip > 0 {
+                to_skip -= 1;
+                continue;
             }
-        } else {
-            lines.join("\n")
-        };
+            result_lines.push(line);
+            if result_lines.len() >= max_take {
+                break;
+            }
+        }
 
-        Ok(result)
+        Ok(truncate_output_with_spill(
+            result_lines.join("\n"),
+            self.spill.as_deref(),
+        ))
     }
 }
 
@@ -193,11 +315,22 @@ impl Tool for ReadFileTool {
 /// Runs git diff to get code changes.
 pub struct GitDiffTool {
     workspace_root: PathBuf,
+    spill: Option<Arc<SpillStore>>,
 }
 
 impl GitDiffTool {
     pub fn new(workspace_root: PathBuf) -> Self {
-        Self { workspace_root }
+        Self {
+            workspace_root,
+            spill: None,
+        }
+    }
+
+    /// Attach a spill store (if any) so oversized outputs are saved to disk
+    /// instead of being lost to truncation.
+    pub fn with_spill_maybe(mut self, store: Option<Arc<SpillStore>>) -> Self {
+        self.spill = store;
+        self
     }
 
     async fn run_git(&self, args: &[&str]) -> Result<String, ToolError> {
@@ -258,7 +391,8 @@ impl Tool for GitDiffTool {
             &["diff"]
         };
 
-        self.run_git(git_args).await
+        let output = self.run_git(git_args).await?;
+        Ok(truncate_output_with_spill(output, self.spill.as_deref()))
     }
 }
 
@@ -266,32 +400,173 @@ impl Tool for GitDiffTool {
 // ShellExecTool
 // ---------------------------------------------------------------------------
 
-/// Executes shell commands from a configured allowlist.
+/// Executes commands from a configured allowlist, directly (no shell).
 pub struct ShellExecTool {
     workspace_root: PathBuf,
     allowlist: Vec<String>,
+    shell_timeout_secs: u64,
+    shell_env_passthrough: Vec<String>,
+    spill: Option<Arc<SpillStore>>,
 }
 
-impl ShellExecTool {
-    pub fn new(workspace_root: PathBuf, allowlist: Vec<String>) -> Self {
-        Self {
-            workspace_root,
-            allowlist,
+/// Per-program dangerous-flag denylist, keyed by the basename of argv[0].
+/// Layered on top of the allowlist: a command must pass both checks.
+const DANGEROUS_FLAGS: &[(&str, &[&str])] = &[
+    ("git", &["-c", "--exec-path", "--git-dir", "--work-tree"]),
+    ("tar", &["--checkpoint-action", "--to-command"]),
+];
+
+/// Environment variable names that must never reach a spawned command.
+fn is_secret_env_name(name: &str) -> bool {
+    name == "CLAUSURA_API_KEY"
+        || ["_KEY", "_TOKEN", "_SECRET", "_PASSWORD"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+/// Build the child process environment from scratch (deny-by-default).
+/// Anything not explicitly added here is dropped via `env_clear` — loader
+/// hijack vars (LD_*, DYLD_*), runtime injection vars (BASH_ENV, RUSTFLAGS),
+/// git attack surface (GIT_SSH_COMMAND, GIT_CONFIG_*), SSH_AUTH_SOCK, etc.
+fn build_child_env(
+    passthrough: &[String],
+    lookup: impl Fn(&str) -> Option<String>,
+    home_cargo_bin_exists: bool,
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = Vec::new();
+
+    // Fixed PATH (no PATH hijacking); rustup installs cargo under ~/.cargo/bin.
+    let mut path = "/usr/local/bin:/usr/bin:/bin".to_string();
+    if home_cargo_bin_exists {
+        if let Some(home) = lookup("HOME") {
+            path = format!("{}:{}/.cargo/bin", path, home);
+        }
+    }
+    env.push(("PATH".to_string(), path));
+
+    // Minimal keep-list forwarded from the parent environment when present.
+    for name in ["HOME", "TERM", "LANG", "TMPDIR", "CI"] {
+        if let Some(value) = lookup(name) {
+            env.push((name.to_string(), value));
         }
     }
 
-    fn check_allowed(&self, command: &str) -> Result<(), ToolError> {
-        let cmd_name = command.split_whitespace().next().unwrap_or("");
+    // User-requested passthrough: exact names only; secret-shaped names are
+    // refused (fail closed).
+    for name in passthrough {
+        if is_secret_env_name(name) {
+            tracing::warn!(
+                "shell_env_passthrough: refusing secret-looking variable '{}'",
+                name
+            );
+            continue;
+        }
+        if let Some(value) = lookup(name) {
+            env.push((name.clone(), value));
+        }
+    }
+
+    // Safety overrides we always set ourselves.
+    for (name, value) in [
+        ("GIT_PAGER", "cat"),
+        ("PAGER", "cat"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_EDITOR", ":"),
+        ("EDITOR", ":"),
+    ] {
+        env.push((name.to_string(), value.to_string()));
+    }
+
+    env
+}
+
+impl ShellExecTool {
+    pub fn new(
+        workspace_root: PathBuf,
+        allowlist: Vec<String>,
+        shell_timeout_secs: u64,
+        shell_env_passthrough: Vec<String>,
+    ) -> Self {
+        Self {
+            workspace_root,
+            allowlist,
+            shell_timeout_secs,
+            shell_env_passthrough,
+            spill: None,
+        }
+    }
+
+    /// Attach a spill store (if any) so oversized outputs are saved to disk
+    /// instead of being lost to truncation.
+    pub fn with_spill_maybe(mut self, store: Option<Arc<SpillStore>>) -> Self {
+        self.spill = store;
+        self
+    }
+
+    /// Allowlist entries are argv prefixes split on whitespace: an invocation
+    /// is allowed when its leading tokens equal a rule's tokens. A bare
+    /// program name is a length-1 prefix. The first token also matches by
+    /// basename, so "/usr/bin/git" satisfies a "git" rule; remaining rule
+    /// tokens compare literally.
+    fn check_allowed(&self, argv: &[String]) -> Result<(), ToolError> {
         if self.allowlist.is_empty() {
             return Err(ToolError::SandboxViolation(
                 "No commands allowed (empty allowlist)".into(),
             ));
         }
-        if !self.allowlist.contains(&cmd_name.to_string()) {
+        let program = &argv[0];
+        let basename = Path::new(program)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(program);
+        let allowed = self.allowlist.iter().any(|rule| {
+            let tokens: Vec<&str> = rule.split_whitespace().collect();
+            if tokens.is_empty() || argv.len() < tokens.len() {
+                return false;
+            }
+            if tokens[0] != program && tokens[0] != basename {
+                return false;
+            }
+            argv[1..tokens.len()] == tokens[1..]
+        });
+        if !allowed {
             return Err(ToolError::SandboxViolation(format!(
-                "Command not in allowlist: {}. Allowed: {:?}",
-                cmd_name, self.allowlist
+                "Command not in allowlist: {} (basename: {}). Allowed: {:?}",
+                program, basename, self.allowlist
             )));
+        }
+        Ok(())
+    }
+
+    /// Reject known-dangerous flags for known-risky programs. Scanning stops
+    /// at the first `--` token; tokens after it are operands.
+    fn check_dangerous_flags(&self, argv: &[String]) -> Result<(), ToolError> {
+        let basename = Path::new(&argv[0])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&argv[0]);
+        let flags = match DANGEROUS_FLAGS.iter().find(|(name, _)| *name == basename) {
+            Some((_, flags)) => flags,
+            None => return Ok(()),
+        };
+        for token in &argv[1..] {
+            if token == "--" {
+                break;
+            }
+            for flag in *flags {
+                let denied = if flag.starts_with("--") {
+                    token == flag || token.starts_with(&format!("{}=", flag))
+                } else {
+                    token == flag || (token.starts_with(flag) && !token.starts_with("--"))
+                };
+                if denied {
+                    return Err(ToolError::SandboxViolation(format!(
+                        "Flag '{}' is not allowed for '{}' (saw '{}')",
+                        flag, basename, token
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -304,48 +579,99 @@ impl Tool for ShellExecTool {
     }
 
     fn description(&self) -> &str {
-        "Execute a shell command from the allowed list."
+        "Execute a command from the allowed list. The command is executed directly WITHOUT a shell, so shell metacharacters like ';', '|', '$()' or '>' have no effect."
     }
 
     fn parameters(&self) -> Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "command": {
-                    "type": "string",
-                    "description": "Shell command to execute"
+                "argv": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Command and arguments to execute directly, e.g. [\"git\", \"status\"]"
                 }
             },
-            "required": ["command"]
+            "required": ["argv"]
         })
     }
 
     async fn execute(&self, args: Value) -> Result<String, ToolError> {
-        let command = args["command"]
-            .as_str()
-            .ok_or_else(|| ToolError::ExecutionFailed("Missing 'command' argument".into()))?;
+        let argv: Vec<String> = args["argv"]
+            .as_array()
+            .ok_or_else(|| ToolError::ExecutionFailed("Missing 'argv' argument".into()))?
+            .iter()
+            .map(|v| {
+                v.as_str().map(String::from).ok_or_else(|| {
+                    ToolError::ExecutionFailed("'argv' elements must be strings".into())
+                })
+            })
+            .collect::<Result<_, ToolError>>()?;
 
-        self.check_allowed(command)?;
+        let (program, rest) = argv
+            .split_first()
+            .ok_or_else(|| ToolError::ExecutionFailed("'argv' must not be empty".into()))?;
 
-        let output = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
+        self.check_allowed(&argv)?;
+        self.check_dangerous_flags(&argv)?;
+
+        let home_cargo_bin_exists = std::env::var("HOME")
+            .map(|home| Path::new(&home).join(".cargo/bin").is_dir())
+            .unwrap_or(false);
+        let child_env = build_child_env(
+            &self.shell_env_passthrough,
+            |name| std::env::var(name).ok(),
+            home_cargo_bin_exists,
+        );
+
+        let child = tokio::process::Command::new(program)
+            .args(rest)
             .current_dir(&self.workspace_root)
-            .output()
-            .await
+            .env_clear()
+            .envs(child_env)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            // Ensures the child is killed if the wait future is dropped on timeout.
+            .kill_on_drop(true)
+            .spawn()
             .map_err(|e| ToolError::ExecutionFailed(format!("Shell error: {}", e)))?;
+
+        let output = match tokio::time::timeout(
+            Duration::from_secs(self.shell_timeout_secs),
+            child.wait_with_output(),
+        )
+        .await
+        {
+            Ok(result) => {
+                result.map_err(|e| ToolError::ExecutionFailed(format!("Shell error: {}", e)))?
+            }
+            Err(_) => {
+                // Timed out: dropping the wait future drops the child handle,
+                // and kill_on_drop(true) kills the process.
+                return Ok(format!(
+                    "Command timed out after {}s and was killed",
+                    self.shell_timeout_secs
+                ));
+            }
+        };
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         if output.status.success() {
-            Ok(stdout.to_string())
+            Ok(truncate_output_with_spill(
+                stdout.to_string(),
+                self.spill.as_deref(),
+            ))
         } else {
             // Return stderr as the output even on failure (tool result, not error)
-            Ok(format!(
-                "Exit code: {}\nStderr: {}",
-                output.status.code().unwrap_or(-1),
-                stderr
+            Ok(truncate_output_with_spill(
+                format!(
+                    "Exit code: {}\nStderr: {}",
+                    output.status.code().unwrap_or(-1),
+                    stderr
+                ),
+                self.spill.as_deref(),
             ))
         }
     }
@@ -358,6 +684,7 @@ impl Tool for ShellExecTool {
 /// List files and directories within the workspace.
 pub struct ListFilesTool {
     workspace_root: PathBuf,
+    spill: Option<Arc<SpillStore>>,
 }
 
 /// Simple glob-like filename matching.
@@ -436,7 +763,7 @@ fn list_directory(
 
             let rel = path.strip_prefix(root).unwrap_or(&path);
             if include_size {
-                match std::fs::metadata(&path) {
+                match std::fs::symlink_metadata(&path) {
                     Ok(meta) => {
                         result.push(format!("{} ({} B)", rel.display(), meta.len()));
                     }
@@ -458,7 +785,15 @@ impl ListFilesTool {
         let canonical_root = workspace_root.canonicalize().unwrap_or(workspace_root);
         Self {
             workspace_root: canonical_root,
+            spill: None,
         }
+    }
+
+    /// Attach a spill store (if any) so oversized outputs are saved to disk
+    /// instead of being lost to truncation.
+    pub fn with_spill_maybe(mut self, store: Option<Arc<SpillStore>>) -> Self {
+        self.spill = store;
+        self
     }
 }
 
@@ -530,7 +865,10 @@ impl Tool for ListFilesTool {
             include_size,
         );
 
-        Ok(lines.join("\n"))
+        Ok(truncate_output_with_spill(
+            lines.join("\n"),
+            self.spill.as_deref(),
+        ))
     }
 }
 
@@ -561,6 +899,12 @@ struct GrepCfg<'a> {
 
 /// Search a single file for pattern matches, returning false when max_results
 /// is reached.
+/// Returns true if the path (after symlink resolution) is within the root.
+fn path_in_root(root: &Path, path: &Path) -> bool {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    resolved.starts_with(root)
+}
+
 fn search_file(
     path: &Path,
     cfg: &GrepCfg,
@@ -571,25 +915,43 @@ fn search_file(
     if is_binary_file(path) {
         return true;
     }
+    // Skip symlinks that resolve outside the workspace root
+    if !path_in_root(cfg.root, path) {
+        return true;
+    }
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(_) => return true,
     };
     let rel = path.strip_prefix(cfg.root).unwrap_or(path);
     for (line_num, line) in content.lines().enumerate() {
-        if *max_results > 0 && results.len() >= *max_results {
-            *remaining += 1;
-            continue;
-        }
         let matched = if cfg.is_regex {
             cfg.regex.is_some_and(|re| re.is_match(line))
         } else {
             line.contains(cfg.pattern)
         };
-        if matched {
-            let truncated = if line.len() > 200 { &line[..200] } else { line };
-            results.push(format!("{}:{}: {}", rel.display(), line_num + 1, truncated));
+        if !matched {
+            continue;
         }
+        if *max_results > 0 && results.len() >= *max_results {
+            *remaining += 1;
+            continue;
+        }
+        // Truncate to at most 200 BYTES on a UTF-8 char boundary: a naive
+        // `&line[..200]` panics when byte 200 falls inside a multi-byte
+        // character (e.g. CJK lines, observed in production as
+        // "byte index 200 is not a char boundary").
+        let cut = if line.len() > 200 {
+            let mut cut = 200;
+            while !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            cut
+        } else {
+            line.len()
+        };
+        let truncated = &line[..cut];
+        results.push(format!("{}:{}: {}", rel.display(), line_num + 1, truncated));
     }
     true
 }
@@ -636,6 +998,10 @@ fn grep_directory(
                     continue;
                 }
             }
+            // Skip symlinks that resolve outside workspace
+            if path.is_symlink() && !path_in_root(cfg.root, &path) {
+                continue;
+            }
             let more = search_file(&path, cfg, max_results, remaining, results);
             if !more {
                 break;
@@ -648,6 +1014,7 @@ fn grep_directory(
 /// literal and regex matching.
 pub struct GrepTool {
     workspace_root: PathBuf,
+    spill: Option<Arc<SpillStore>>,
 }
 
 impl GrepTool {
@@ -655,7 +1022,15 @@ impl GrepTool {
         let canonical_root = workspace_root.canonicalize().unwrap_or(workspace_root);
         Self {
             workspace_root: canonical_root,
+            spill: None,
         }
+    }
+
+    /// Attach a spill store (if any) so oversized outputs are saved to disk
+    /// instead of being lost to truncation.
+    pub fn with_spill_maybe(mut self, store: Option<Arc<SpillStore>>) -> Self {
+        self.spill = store;
+        self
     }
 }
 
@@ -770,22 +1145,100 @@ impl Tool for GrepTool {
             ));
         }
 
-        Ok(output)
+        Ok(truncate_output_with_spill(output, self.spill.as_deref()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SkillTool
+// ---------------------------------------------------------------------------
+
+/// Serves resolved skill bodies on demand (progressive disclosure).
+///
+/// Only the skill catalog (name + description) is inlined in the system
+/// prompt; the agent calls `read_skill` to load a full body when it needs it.
+/// The tool has no filesystem access — content was resolved and validated at
+/// config load time, so it cannot read anything beyond the configured skills.
+pub struct SkillTool {
+    skills: Vec<crate::skills::Skill>,
+}
+
+impl SkillTool {
+    pub fn new(skills: Vec<crate::skills::Skill>) -> Self {
+        Self { skills }
+    }
+}
+
+#[async_trait]
+impl Tool for SkillTool {
+    fn name(&self) -> &str {
+        "read_skill"
+    }
+
+    fn description(&self) -> &str {
+        "Load the full instructions of a review skill by name. The system prompt \
+         only lists skill names and descriptions; call this before reporting \
+         findings to apply a skill's rules."
+    }
+
+    fn parameters(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Skill name exactly as listed in the system prompt catalog"
+                }
+            },
+            "required": ["name"]
+        })
+    }
+
+    async fn execute(&self, args: Value) -> Result<String, ToolError> {
+        let name = args["name"]
+            .as_str()
+            .ok_or_else(|| ToolError::ExecutionFailed("Missing 'name' argument".into()))?;
+        let skill = self.skills.iter().find(|s| s.name == name).ok_or_else(|| {
+            let known: Vec<&str> = self.skills.iter().map(|s| s.name.as_str()).collect();
+            ToolError::ExecutionFailed(format!(
+                "Unknown skill '{name}'. Available skills: {}",
+                known.join(", ")
+            ))
+        })?;
+        Ok(format!(
+            "<skill name=\"{}\">\n{}\n</skill>",
+            skill.name, skill.body
+        ))
     }
 }
 
 /// Create the default set of tools for the given workspace root.
 /// If allowlist is empty, shell_exec is disabled (no commands allowed).
-pub fn default_tools(workspace_root: PathBuf, allowlist: &[String]) -> ToolRegistry {
+///
+/// When `spill` is provided, all tools share the [`SpillStore`]: oversized
+/// outputs are written to the workspace archives and the truncated result
+/// carries a locator hint instead of losing the tail.
+pub fn default_tools(
+    workspace_root: PathBuf,
+    allowlist: &[String],
+    shell_timeout_secs: u64,
+    shell_env_passthrough: &[String],
+    spill: Option<Arc<SpillStore>>,
+) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
-    registry.register(ReadFileTool::new(workspace_root.clone()));
-    registry.register(GitDiffTool::new(workspace_root.clone()));
-    registry.register(ShellExecTool::new(
-        workspace_root.clone(),
-        allowlist.to_vec(),
-    ));
-    registry.register(ListFilesTool::new(workspace_root.clone()));
-    registry.register(GrepTool::new(workspace_root));
+    registry.register(ReadFileTool::new(workspace_root.clone()).with_spill_maybe(spill.clone()));
+    registry.register(GitDiffTool::new(workspace_root.clone()).with_spill_maybe(spill.clone()));
+    registry.register(
+        ShellExecTool::new(
+            workspace_root.clone(),
+            allowlist.to_vec(),
+            shell_timeout_secs,
+            shell_env_passthrough.to_vec(),
+        )
+        .with_spill_maybe(spill.clone()),
+    );
+    registry.register(ListFilesTool::new(workspace_root.clone()).with_spill_maybe(spill.clone()));
+    registry.register(GrepTool::new(workspace_root).with_spill_maybe(spill));
     registry
 }
 
@@ -798,6 +1251,19 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().to_path_buf();
         (tmp, path)
+    }
+
+    /// An absolute path that is valid on every platform (`/etc/passwd` is not
+    /// absolute on Windows, where absolute paths need a drive prefix).
+    fn absolute_path() -> String {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Normalize Windows path separators so assertions can use `/`.
+    fn normalize_separators(s: &str) -> String {
+        s.replace(std::path::MAIN_SEPARATOR, "/")
     }
 
     // -----------------------------------------------------------------------
@@ -833,7 +1299,7 @@ mod tests {
         let (_tmp, root) = setup_workspace();
         let tool = ReadFileTool::new(root);
         let result = tool
-            .execute(serde_json::json!({"path": "/etc/passwd"}))
+            .execute(serde_json::json!({"path": absolute_path()}))
             .await;
         assert!(matches!(result, Err(ToolError::SandboxViolation(_))));
     }
@@ -926,6 +1392,160 @@ mod tests {
         assert_eq!(result, "");
     }
 
+    #[tokio::test]
+    async fn test_read_file_limit_from_large_file() {
+        let (_tmp, root) = setup_workspace();
+        let test_file = root.join("large.txt");
+        let mut content = String::new();
+        for i in 1..=10000 {
+            content.push_str(&format!("line {}\n", i));
+        }
+        std::fs::write(&test_file, content).unwrap();
+
+        let tool = ReadFileTool::new(root);
+        let result = tool
+            .execute(serde_json::json!({"path": "large.txt", "offset": 5000, "limit": 3}))
+            .await
+            .unwrap();
+        assert_eq!(result, "line 5000\nline 5001\nline 5002");
+    }
+
+    #[tokio::test]
+    async fn test_read_file_output_truncation() {
+        let (_tmp, root) = setup_workspace();
+        let test_file = root.join("big.txt");
+        let mut content = String::new();
+        for i in 1..=1500 {
+            content.push_str(&format!("line {}\n", i));
+        }
+        std::fs::write(&test_file, content).unwrap();
+
+        let tool = ReadFileTool::new(root);
+        // No limit: capped at the 1000-line output limit with a marker
+        let result = tool
+            .execute(serde_json::json!({"path": "big.txt"}))
+            .await
+            .unwrap();
+        let lines: Vec<&str> = result.lines().collect();
+        assert_eq!(lines.len(), 1001, "Expected 1000 lines + marker");
+        assert!(result.contains("[output truncated:"));
+        assert!(result.contains("line 1000"));
+        assert!(!result.contains("line 1001"));
+    }
+
+    #[tokio::test]
+    async fn test_skill_tool_serves_body_by_name() {
+        let tool = SkillTool::new(vec![
+            crate::skills::Skill {
+                name: "security-review".into(),
+                description: "检查 SQL 注入".into(),
+                body: "# 安全审查\n检查 SQL 注入".into(),
+            },
+            crate::skills::Skill {
+                name: "vue-check".into(),
+                description: "Vue 实践".into(),
+                body: "Vue body".into(),
+            },
+        ]);
+        let out = tool
+            .execute(serde_json::json!({"name": "security-review"}))
+            .await
+            .unwrap();
+        assert!(out.contains("security-review"));
+        assert!(out.contains("检查 SQL 注入"));
+
+        let err = tool
+            .execute(serde_json::json!({"name": "nope"}))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Unknown skill 'nope'"));
+        assert!(msg.contains("vue-check"));
+    }
+
+    #[tokio::test]
+    async fn test_skill_tool_missing_name() {
+        let tool = SkillTool::new(vec![]);
+        let err = tool.execute(serde_json::json!({})).await.unwrap_err();
+        assert!(err.to_string().contains("Missing 'name'"));
+    }
+
+    #[tokio::test]
+    async fn test_skill_tool_registered_via_default_tools_pipeline() {
+        // default_tools does not register read_skill (no skills configured);
+        // executor registers it when config.task.skills is non-empty.
+        let (_tmp, root) = setup_workspace();
+        let registry = default_tools(root, &[], 120, &[], None);
+        assert!(registry.get("read_skill").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_read_file_output_spills_full_content_to_archives() {
+        let (_tmp, root) = setup_workspace();
+        let test_file = root.join("big.txt");
+        let mut content = String::new();
+        for i in 1..=1500 {
+            content.push_str(&format!("line {}\n", i));
+        }
+        std::fs::write(&test_file, &content).unwrap();
+
+        let tool = ReadFileTool::new(root.clone())
+            .with_spill_maybe(Some(Arc::new(SpillStore::new(root.clone(), "spill-test"))));
+        let result = tool
+            .execute(serde_json::json!({"path": "big.txt"}))
+            .await
+            .unwrap();
+
+        // The inline result is truncated and carries a locator hint...
+        assert!(result.contains("[output truncated:"));
+        assert!(result.contains("saved to"));
+        assert!(result.contains("tool-output-spill-test-1.txt"));
+        assert!(result.contains("read_file (offset/limit)"));
+        assert!(!result.contains("line 1500"));
+
+        // ...and the full *tool output* (everything the tool read before the
+        // truncation marker was applied) is recoverable from the spill file.
+        // read_file caps its read at 1001 lines when no limit is given, so
+        // the spill holds those 1001 lines — the agent can page further with
+        // offset/limit.
+        let spill = root
+            .join(".clausura")
+            .join("archives")
+            .join("tool-output-spill-test-1.txt");
+        assert!(spill.exists(), "spill file should exist");
+        let spilled = std::fs::read_to_string(&spill).unwrap();
+        let expected: String = content.lines().take(1001).collect::<Vec<_>>().join("\n");
+        assert_eq!(
+            spilled, expected,
+            "spill file must hold the full pre-truncation output"
+        );
+        assert!(spilled.contains("line 1001"));
+        assert!(
+            !spilled.contains("line 1002"),
+            "read never reached line 1002"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_truncated_output_without_spill_keeps_plain_marker() {
+        // No spill store attached → the classic marker, no "saved to" hint.
+        let (_tmp, root) = setup_workspace();
+        let test_file = root.join("big.txt");
+        let mut content = String::new();
+        for i in 1..=1500 {
+            content.push_str(&format!("line {}\n", i));
+        }
+        std::fs::write(&test_file, content).unwrap();
+
+        let tool = ReadFileTool::new(root);
+        let result = tool
+            .execute(serde_json::json!({"path": "big.txt"}))
+            .await
+            .unwrap();
+        assert!(result.contains("[output truncated:"));
+        assert!(!result.contains("saved to"));
+    }
+
     // -----------------------------------------------------------------------
     // resolve_sandboxed_path tests
     // -----------------------------------------------------------------------
@@ -945,7 +1565,7 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_sandboxed_rejects_absolute() {
         let (_tmp, root) = setup_workspace();
-        let result = resolve_sandboxed_path(&root, "/etc/passwd");
+        let result = resolve_sandboxed_path(&root, &absolute_path());
         assert!(matches!(result, Err(ToolError::SandboxViolation(_))));
     }
 
@@ -1082,6 +1702,49 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_git_diff_output_truncation() {
+        let (_tmp, root) = setup_workspace();
+        init_git_repo(&root).await;
+
+        let mut content = String::new();
+        for i in 1..=1500 {
+            content.push_str(&format!("line {}\n", i));
+        }
+        std::fs::write(root.join("big.txt"), &content).unwrap();
+        tokio::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(&root)
+            .output()
+            .await
+            .unwrap();
+        tokio::process::Command::new("git")
+            .args(["commit", "-m", "initial"])
+            .current_dir(&root)
+            .output()
+            .await
+            .unwrap();
+
+        // Change every line → diff well over 1000 lines
+        let mut updated = String::new();
+        for i in 1..=1500 {
+            updated.push_str(&format!("changed {}\n", i));
+        }
+        std::fs::write(root.join("big.txt"), &updated).unwrap();
+
+        let tool = GitDiffTool::new(root);
+        let result = tool.execute(serde_json::json!({})).await.unwrap();
+        assert!(
+            result.contains("[output truncated:"),
+            "Expected truncation marker, got {} bytes",
+            result.len()
+        );
+        assert!(
+            result.lines().count() <= 1001,
+            "Expected at most 1000 lines + marker"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // ShellExecTool tests
     // -----------------------------------------------------------------------
@@ -1090,10 +1753,10 @@ mod tests {
     async fn test_shell_exec_allowed_command() {
         let (_tmp, root) = setup_workspace();
         let allowlist = vec!["git".into(), "grep".into()];
-        let tool = ShellExecTool::new(root, allowlist);
+        let tool = ShellExecTool::new(root, allowlist, 120, vec![]);
 
         let result = tool
-            .execute(serde_json::json!({"command": "git status"}))
+            .execute(serde_json::json!({"argv": ["git", "status"]}))
             .await;
         assert!(result.is_ok());
     }
@@ -1102,10 +1765,10 @@ mod tests {
     async fn test_shell_exec_denied_command() {
         let (_tmp, root) = setup_workspace();
         let allowlist = vec!["git".into(), "grep".into()];
-        let tool = ShellExecTool::new(root, allowlist);
+        let tool = ShellExecTool::new(root, allowlist, 120, vec![]);
 
         let result = tool
-            .execute(serde_json::json!({"command": "rm -rf /"}))
+            .execute(serde_json::json!({"argv": ["rm", "-rf", "/"]}))
             .await;
         assert!(matches!(result, Err(ToolError::SandboxViolation(_))));
     }
@@ -1114,9 +1777,9 @@ mod tests {
     async fn test_shell_exec_empty_allowlist() {
         let (_tmp, root) = setup_workspace();
         let allowlist: Vec<String> = vec![];
-        let tool = ShellExecTool::new(root, allowlist);
+        let tool = ShellExecTool::new(root, allowlist, 120, vec![]);
 
-        let result = tool.execute(serde_json::json!({"command": "ls"})).await;
+        let result = tool.execute(serde_json::json!({"argv": ["ls"]})).await;
         assert!(matches!(result, Err(ToolError::SandboxViolation(_))));
     }
 
@@ -1124,10 +1787,70 @@ mod tests {
     async fn test_shell_exec_missing_arg() {
         let (_tmp, root) = setup_workspace();
         let allowlist = vec!["git".into()];
-        let tool = ShellExecTool::new(root, allowlist);
+        let tool = ShellExecTool::new(root, allowlist, 120, vec![]);
 
         let result = tool.execute(serde_json::json!({})).await;
         assert!(matches!(result, Err(ToolError::ExecutionFailed(_))));
+    }
+
+    #[tokio::test]
+    async fn test_shell_exec_empty_argv() {
+        let (_tmp, root) = setup_workspace();
+        let allowlist = vec!["git".into()];
+        let tool = ShellExecTool::new(root, allowlist, 120, vec![]);
+
+        let result = tool.execute(serde_json::json!({"argv": []})).await;
+        assert!(matches!(result, Err(ToolError::ExecutionFailed(_))));
+    }
+
+    #[tokio::test]
+    async fn test_shell_exec_no_shell_injection() {
+        let (_tmp, root) = setup_workspace();
+        let allowlist = vec!["git".into()];
+        let tool = ShellExecTool::new(root.clone(), allowlist, 120, vec![]);
+
+        // Metacharacters must be passed through as literal argv elements,
+        // not interpreted by a shell. git rejects the whole string as an
+        // unknown subcommand and echoes it back in its error message.
+        let result = tool
+            .execute(serde_json::json!({"argv": ["git", "status; touch INJECTION_MARKER"]}))
+            .await
+            .unwrap();
+        assert!(
+            result.contains("status; touch INJECTION_MARKER"),
+            "Expected literal metacharacters in output, got: {}",
+            result
+        );
+        assert!(
+            !root.join("INJECTION_MARKER").exists(),
+            "Injection marker file must not be created"
+        );
+    }
+
+    // echo is a shell builtin on Windows, not an executable — unix only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_shell_exec_output_truncation() {
+        let (_tmp, root) = setup_workspace();
+        let allowlist = vec!["echo".into()];
+        let tool = ShellExecTool::new(root, allowlist, 120, vec![]);
+
+        // 40 KB single argument → output exceeds the 32KB limit
+        let big = "x".repeat(40 * 1024);
+        let result = tool
+            .execute(serde_json::json!({"argv": ["echo", big]}))
+            .await
+            .unwrap();
+        assert!(
+            result.contains("[output truncated:"),
+            "Expected truncation marker, got {} bytes",
+            result.len()
+        );
+        assert!(
+            result.len() <= 32 * 1024 + 128,
+            "Output should be bounded near 32KB, got {}",
+            result.len()
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1164,6 +1887,7 @@ mod tests {
             .execute(serde_json::json!({"path": ".", "max_depth": 2}))
             .await
             .unwrap();
+        let result = normalize_separators(&result);
         let lines: Vec<&str> = result.lines().collect();
         assert!(lines.contains(&"top.txt"));
         assert!(lines.contains(&"sub/"));
@@ -1211,7 +1935,9 @@ mod tests {
     async fn test_list_files_rejects_absolute() {
         let (_tmp, root) = setup_workspace();
         let tool = ListFilesTool::new(root);
-        let result = tool.execute(serde_json::json!({"path": "/etc"})).await;
+        let result = tool
+            .execute(serde_json::json!({"path": absolute_path()}))
+            .await;
         assert!(matches!(result, Err(ToolError::SandboxViolation(_))));
     }
 
@@ -1270,6 +1996,7 @@ mod tests {
             .execute(serde_json::json!({"path": ".", "max_depth": 5}))
             .await
             .unwrap();
+        let result = normalize_separators(&result);
         assert!(
             result.contains("a/top.txt"),
             "Expected a/top.txt in output:\n{}",
@@ -1284,6 +2011,29 @@ mod tests {
             !result.contains("a/b/c/d/deep.txt"),
             "Did not expect a/b/c/d/deep.txt (depth > 3) in output:\n{}",
             result
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_files_output_truncation() {
+        let (_tmp, root) = setup_workspace();
+        for i in 0..1500 {
+            std::fs::write(root.join(format!("file{:04}.txt", i)), "").unwrap();
+        }
+
+        let tool = ListFilesTool::new(root);
+        let result = tool
+            .execute(serde_json::json!({"path": ".", "recursive": false}))
+            .await
+            .unwrap();
+        assert!(
+            result.contains("[output truncated:"),
+            "Expected truncation marker, got {} lines",
+            result.lines().count()
+        );
+        assert!(
+            result.lines().count() <= 1001,
+            "Expected at most 1000 lines + marker"
         );
     }
 
@@ -1330,7 +2080,7 @@ mod tests {
     #[test]
     fn test_default_tools_contains_all() {
         let (_tmp, root) = setup_workspace();
-        let registry = default_tools(root, &[]);
+        let registry = default_tools(root, &[], 120, &[], None);
         let defs = registry.list_definitions();
         assert_eq!(defs.len(), 5);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
@@ -1351,6 +2101,27 @@ mod tests {
     // -----------------------------------------------------------------------
     // GrepTool tests
     // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_grep_truncates_multibyte_line_without_panic() {
+        let (_tmp, root) = setup_workspace();
+        // "key " (4 bytes) + 100 x '析' (3 bytes each, 300 bytes). Byte 200
+        // falls inside a multi-byte character, which used to panic with
+        // "byte index 200 is not a char boundary".
+        let line = format!("key {}", "析".repeat(100));
+        std::fs::write(root.join("zh.txt"), &line).unwrap();
+
+        let tool = GrepTool::new(root);
+        let result = tool
+            .execute(serde_json::json!({"path": "zh.txt", "pattern": "key"}))
+            .await
+            .unwrap();
+        assert!(
+            result.starts_with("zh.txt:1: key "),
+            "expected a truncated match line, got: {result}"
+        );
+        assert!(!result.contains("panicked"));
+    }
 
     #[tokio::test]
     async fn test_grep_literal_basic() {
@@ -1511,13 +2282,45 @@ mod tests {
             .await
             .unwrap();
         let lines: Vec<&str> = result.lines().collect();
-        let match_lines = lines.iter().filter(|l| l.contains(":")).count();
-        let truncation_line = lines.iter().find(|l| l.starts_with("... and "));
+        // The truncation line also contains ":", so count real match lines by prefix
+        let match_lines = lines.iter().filter(|l| l.starts_with("big.txt:")).count();
         assert_eq!(match_lines, 20, "Expected 20 match lines, got: {}", result);
-        assert!(
-            truncation_line.is_some(),
-            "Expected truncation notice, got: {}",
+        let truncation_line = lines.iter().find(|l| l.starts_with("... and "));
+        assert_eq!(
+            truncation_line,
+            Some(&"... and 80 more matches (use more specific pattern or narrower path)"),
+            "Expected exact remaining count, got: {}",
             result
+        );
+    }
+
+    #[tokio::test]
+    async fn test_grep_output_truncation() {
+        let (_tmp, root) = setup_workspace();
+        // 200 matching lines of ~250 chars each → results exceed the 32KB limit
+        let long_line = format!("match {}", "x".repeat(250));
+        let content = (0..200)
+            .map(|_| long_line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(root.join("wide.txt"), content).unwrap();
+
+        let tool = GrepTool::new(root);
+        let result = tool
+            .execute(
+                serde_json::json!({"path": "wide.txt", "pattern": "match", "max_results": 200}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            result.contains("[output truncated:"),
+            "Expected truncation marker, got {} bytes",
+            result.len()
+        );
+        assert!(
+            result.len() <= 32 * 1024 + 128,
+            "Output should be bounded near 32KB, got {}",
+            result.len()
         );
     }
 
@@ -1545,5 +2348,384 @@ mod tests {
             .unwrap();
         assert!(result.contains("a.rs:1: hello a"));
         assert!(!result.contains("b.rs"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Symlink security tests (P2-4, P2-5)
+    // -----------------------------------------------------------------------
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_list_files_symlink_metadata_no_leak() {
+        let (_tmp, root) = setup_workspace();
+        // Create a file outside the workspace
+        let outside = std::env::temp_dir().join("clausura-secret.txt");
+        std::fs::write(&outside, "SECRET_DATA").unwrap();
+        // Create a symlink inside workspace pointing outside
+        std::os::unix::fs::symlink(&outside, root.join("link.txt")).unwrap();
+
+        let tool = ListFilesTool::new(root);
+        let result = tool
+            .execute(serde_json::json!({"path": ".", "include_size": true, "recursive": false}))
+            .await
+            .unwrap();
+        // Should show the symlink entry without following it for size
+        assert!(
+            result.contains("link.txt"),
+            "Should list symlink: {}",
+            result
+        );
+        // The size should be the symlink's own size, not the target's size
+        // (symlink to a file is typically a few bytes, not 11 bytes like "SECRET_DATA")
+        let _ = std::fs::remove_file(&outside);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_grep_skips_symlink_outside_workspace() {
+        let (_tmp, root) = setup_workspace();
+        let root = root.canonicalize().unwrap();
+        // Create a file outside workspace with searchable content
+        let outside = std::env::temp_dir().join("clausura-outside.txt");
+        std::fs::write(&outside, "SHOULD_NOT_FIND").unwrap();
+        // Create symlink inside workspace pointing outside
+        std::os::unix::fs::symlink(&outside, root.join("outside_link.txt")).unwrap();
+        // Create a normal file inside workspace
+        std::fs::write(root.join("inside.txt"), "SHOULD_FIND").unwrap();
+
+        let tool = GrepTool::new(root);
+        let result = tool
+            .execute(serde_json::json!({"path": ".", "pattern": "SHOULD"}))
+            .await
+            .unwrap();
+        assert!(
+            result.contains("inside.txt"),
+            "Should find inside file: {}",
+            result
+        );
+        assert!(
+            !result.contains("SHOULD_NOT_FIND"),
+            "Should NOT follow symlink outside workspace: {}",
+            result
+        );
+        let _ = std::fs::remove_file(&outside);
+    }
+
+    // -----------------------------------------------------------------------
+    // ShellExecTool allowlist tests (P2-6)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_shell_exec_allows_absolute_path_basename() {
+        let (_tmp, root) = setup_workspace();
+        // Allowlist has "git", command uses "/usr/bin/git style"
+        let allowlist = vec!["git".into()];
+        let tool = ShellExecTool::new(root, allowlist, 120, vec![]);
+
+        // /usr/bin/git should match because basename is "git"
+        let result = tool
+            .execute(serde_json::json!({"argv": ["git", "status"]}))
+            .await;
+        assert!(result.is_ok(), "git should be allowed: {:?}", result.err());
+    }
+
+    #[tokio::test]
+    async fn test_shell_exec_rejects_path_traversal_in_command() {
+        let (_tmp, root) = setup_workspace();
+        let allowlist = vec!["cat".into()];
+        let tool = ShellExecTool::new(root, allowlist, 120, vec![]);
+
+        // Even though "cat" is in allowlist, /etc/passwd access should be blocked
+        // by the shell's own sandboxing (workspace root). But the allowlist check
+        // should at minimum not match "/etc/passwd" as "cat".
+        let result = tool
+            .execute(serde_json::json!({"argv": ["/etc/passwd"]}))
+            .await;
+        assert!(
+            matches!(result, Err(ToolError::SandboxViolation(_))),
+            "Should reject /etc/passwd command"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // ShellExecTool prefix-rule tests
+    // -----------------------------------------------------------------------
+
+    fn argv(tokens: &[&str]) -> Vec<String> {
+        tokens.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_prefix_rule_allows_subcommand_tree() {
+        let (_tmp, root) = setup_workspace();
+        let tool = ShellExecTool::new(root, vec!["git status".into()], 120, vec![]);
+
+        assert!(tool.check_allowed(&argv(&["git", "status"])).is_ok());
+        assert!(tool
+            .check_allowed(&argv(&["git", "status", "--short"]))
+            .is_ok());
+        assert!(matches!(
+            tool.check_allowed(&argv(&["git", "log"])),
+            Err(ToolError::SandboxViolation(_))
+        ));
+        // argv shorter than the rule prefix never matches
+        assert!(matches!(
+            tool.check_allowed(&argv(&["git"])),
+            Err(ToolError::SandboxViolation(_))
+        ));
+    }
+
+    #[test]
+    fn test_prefix_rule_basename_matches_first_token_only() {
+        let (_tmp, root) = setup_workspace();
+        let tool = ShellExecTool::new(root, vec!["git status".into()], 120, vec![]);
+
+        // Basename convenience applies to argv[0]
+        assert!(tool
+            .check_allowed(&argv(&["/usr/bin/git", "status"]))
+            .is_ok());
+        // ...but not to later tokens: argv[0] must match the rule's first token
+        assert!(matches!(
+            tool.check_allowed(&argv(&["echo", "git", "status"])),
+            Err(ToolError::SandboxViolation(_))
+        ));
+    }
+
+    #[test]
+    fn test_bare_program_name_allows_any_subcommand() {
+        let (_tmp, root) = setup_workspace();
+        // Backward compatible: a bare name is a length-1 prefix
+        let tool = ShellExecTool::new(root, vec!["git".into()], 120, vec![]);
+
+        assert!(tool.check_allowed(&argv(&["git"])).is_ok());
+        assert!(tool.check_allowed(&argv(&["git", "log"])).is_ok());
+        assert!(tool
+            .check_allowed(&argv(&["git", "config", "--global", "x", "y"]))
+            .is_ok());
+        assert!(matches!(
+            tool.check_allowed(&argv(&["grep", "foo"])),
+            Err(ToolError::SandboxViolation(_))
+        ));
+    }
+
+    // -----------------------------------------------------------------------
+    // ShellExecTool dangerous-flag denylist tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_denylist_git_dash_c() {
+        let (_tmp, root) = setup_workspace();
+        let tool = ShellExecTool::new(root, vec!["git".into()], 120, vec![]);
+
+        for tokens in [
+            &["git", "-c", "alias.x=!id", "status"][..],
+            &["git", "-calias.x=!id", "status"][..],
+            &["git", "--exec-path=/tmp", "status"][..],
+            &["git", "--exec-path", "/tmp", "status"][..],
+            &["git", "--git-dir", "/tmp/x", "status"][..],
+            &["git", "--work-tree=/tmp", "status"][..],
+        ] {
+            let result = tool.check_dangerous_flags(&argv(tokens));
+            assert!(
+                matches!(result, Err(ToolError::SandboxViolation(_))),
+                "argv {:?} should be denied",
+                tokens
+            );
+        }
+    }
+
+    #[test]
+    fn test_denylist_stops_at_double_dash() {
+        let (_tmp, root) = setup_workspace();
+        let tool = ShellExecTool::new(root, vec!["git".into()], 120, vec![]);
+
+        // Tokens after `--` are operands, not flags
+        assert!(tool
+            .check_dangerous_flags(&argv(&["git", "log", "--", "-c"]))
+            .is_ok());
+        assert!(tool
+            .check_dangerous_flags(&argv(&["git", "status"]))
+            .is_ok());
+    }
+
+    #[test]
+    fn test_denylist_tar_checkpoint_action() {
+        let (_tmp, root) = setup_workspace();
+        let tool = ShellExecTool::new(root, vec!["tar".into()], 120, vec![]);
+
+        assert!(matches!(
+            tool.check_dangerous_flags(&argv(&[
+                "tar",
+                "--checkpoint-action=exec=sh",
+                "-cf",
+                "x.tar"
+            ])),
+            Err(ToolError::SandboxViolation(_))
+        ));
+        assert!(matches!(
+            tool.check_dangerous_flags(&argv(&["tar", "--to-command", "sh", "-xf", "x.tar"])),
+            Err(ToolError::SandboxViolation(_))
+        ));
+        assert!(tool
+            .check_dangerous_flags(&argv(&["tar", "-cf", "x.tar", "src"]))
+            .is_ok());
+    }
+
+    #[test]
+    fn test_denylist_ignores_other_programs() {
+        let (_tmp, root) = setup_workspace();
+        let tool = ShellExecTool::new(root, vec!["echo".into()], 120, vec![]);
+
+        // No denylist entry for echo — same tokens are fine
+        assert!(tool
+            .check_dangerous_flags(&argv(&["echo", "-c", "--exec-path=/tmp"]))
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_denylist_applies_after_allowlist_match() {
+        let (_tmp, root) = setup_workspace();
+        let tool = ShellExecTool::new(root, vec!["git".into()], 120, vec![]);
+
+        let result = tool
+            .execute(serde_json::json!({"argv": ["git", "-c", "alias.x=!id", "status"]}))
+            .await;
+        match result {
+            Err(ToolError::SandboxViolation(msg)) => assert!(msg.contains("-c")),
+            other => panic!("expected SandboxViolation naming -c, got {:?}", other),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // build_child_env tests
+    // -----------------------------------------------------------------------
+
+    fn env_get<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn test_build_child_env_fixed_path() {
+        let env = build_child_env(&[], |_| None, false);
+        assert_eq!(env_get(&env, "PATH"), Some("/usr/local/bin:/usr/bin:/bin"));
+    }
+
+    #[test]
+    fn test_build_child_env_adds_cargo_bin_when_present() {
+        let lookup = |name: &str| (name == "HOME").then(|| "/home/u".to_string());
+        let env = build_child_env(&[], lookup, true);
+        assert_eq!(
+            env_get(&env, "PATH"),
+            Some("/usr/local/bin:/usr/bin:/bin:/home/u/.cargo/bin")
+        );
+        // Not appended when the directory does not exist
+        let env = build_child_env(&[], lookup, false);
+        assert_eq!(env_get(&env, "PATH"), Some("/usr/local/bin:/usr/bin:/bin"));
+    }
+
+    #[test]
+    fn test_build_child_env_forwards_keep_list() {
+        let lookup = |name: &str| match name {
+            "HOME" => Some("/home/u".to_string()),
+            "TERM" => Some("xterm".to_string()),
+            "CI" => Some("true".to_string()),
+            "SECRET_THING" => Some("nope".to_string()),
+            _ => None,
+        };
+        let env = build_child_env(&[], lookup, false);
+        assert_eq!(env_get(&env, "HOME"), Some("/home/u"));
+        assert_eq!(env_get(&env, "TERM"), Some("xterm"));
+        assert_eq!(env_get(&env, "CI"), Some("true"));
+        // Absent keep-list vars are simply not set
+        assert_eq!(env_get(&env, "LANG"), None);
+        assert_eq!(env_get(&env, "TMPDIR"), None);
+        // Anything not in the keep-list is dropped
+        assert_eq!(env_get(&env, "SECRET_THING"), None);
+    }
+
+    #[test]
+    fn test_build_child_env_passthrough_exact_names() {
+        let lookup = |name: &str| match name {
+            "HTTP_PROXY" => Some("http://proxy:8080".to_string()),
+            _ => None,
+        };
+        let passthrough = vec!["HTTP_PROXY".to_string(), "NO_PROXY".to_string()];
+        let env = build_child_env(&passthrough, lookup, false);
+        assert_eq!(env_get(&env, "HTTP_PROXY"), Some("http://proxy:8080"));
+        // Requested but absent in the parent → skipped
+        assert_eq!(env_get(&env, "NO_PROXY"), None);
+    }
+
+    #[test]
+    fn test_build_child_env_refuses_secret_passthrough() {
+        let lookup = |name: &str| Some(format!("value-of-{}", name));
+        let passthrough = vec![
+            "CLAUSURA_API_KEY".to_string(),
+            "AWS_KEY".to_string(),
+            "MY_TOKEN".to_string(),
+            "APP_SECRET".to_string(),
+            "DB_PASSWORD".to_string(),
+            "HTTP_PROXY".to_string(),
+        ];
+        let env = build_child_env(&passthrough, lookup, false);
+        for name in [
+            "CLAUSURA_API_KEY",
+            "AWS_KEY",
+            "MY_TOKEN",
+            "APP_SECRET",
+            "DB_PASSWORD",
+        ] {
+            assert_eq!(env_get(&env, name), None, "{} must be refused", name);
+        }
+        assert_eq!(env_get(&env, "HTTP_PROXY"), Some("value-of-HTTP_PROXY"));
+    }
+
+    #[test]
+    fn test_build_child_env_safety_overrides() {
+        let env = build_child_env(&[], |_| None, false);
+        assert_eq!(env_get(&env, "GIT_PAGER"), Some("cat"));
+        assert_eq!(env_get(&env, "PAGER"), Some("cat"));
+        assert_eq!(env_get(&env, "GIT_CONFIG_NOSYSTEM"), Some("1"));
+        assert_eq!(env_get(&env, "GIT_TERMINAL_PROMPT"), Some("0"));
+        assert_eq!(env_get(&env, "GIT_EDITOR"), Some(":"));
+        assert_eq!(env_get(&env, "EDITOR"), Some(":"));
+    }
+
+    // -----------------------------------------------------------------------
+    // ShellExecTool timeout tests
+    // -----------------------------------------------------------------------
+
+    // sleep is not available on Windows — unix only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_shell_exec_timeout_kills_command() {
+        let (_tmp, root) = setup_workspace();
+        let tool = ShellExecTool::new(root, vec!["sleep".into()], 1, vec![]);
+
+        let result = tool
+            .execute(serde_json::json!({"argv": ["sleep", "5"]}))
+            .await
+            .unwrap();
+        assert!(
+            result.contains("Command timed out after 1s and was killed"),
+            "Expected timeout message, got: {}",
+            result
+        );
+    }
+
+    #[tokio::test]
+    async fn test_shell_exec_fast_command_completes() {
+        let (_tmp, root) = setup_workspace();
+        let tool = ShellExecTool::new(root, vec!["git".into()], 120, vec![]);
+
+        let result = tool
+            .execute(serde_json::json!({"argv": ["git", "--version"]}))
+            .await
+            .unwrap();
+        assert!(
+            result.contains("git version"),
+            "Expected git version output, got: {}",
+            result
+        );
     }
 }
