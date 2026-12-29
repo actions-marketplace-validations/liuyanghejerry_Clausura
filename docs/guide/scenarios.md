@@ -10,7 +10,7 @@ The most common use case — catch SQL injection, XSS, hardcoded secrets, and in
 version: "1"
 task:
   name: security-review
-  model: gpt-4o
+  model: gpt-5.5
   vendor: openai
   prompt_template: |
     Review the git diff for security issues. For each finding use the specified rule_id.
@@ -81,7 +81,7 @@ Ensure translation coverage stays consistent across locales.
 version: "1"
 task:
   name: i18n-check
-  model: gpt-4o-mini
+  model: gpt-5.4-mini
   vendor: openai
   prompt_template: |
     Review the git diff for internationalization issues. Locale files are in locales/ or i18n/ directories.
@@ -113,7 +113,7 @@ task:
       action: warn
 ```
 
-Note the use of `gpt-4o-mini` — classification tasks like "is this string hardcoded?" don't need a frontier model.
+Note the use of `gpt-5.4-mini` — classification tasks like "is this string hardcoded?" don't need a frontier model.
 
 ## Scenario 3: Architecture Compliance
 
@@ -123,7 +123,7 @@ Enforce layer boundaries and import rules in a layered architecture.
 version: "1"
 task:
   name: architecture-check
-  model: gpt-4o
+  model: gpt-5.5
   vendor: openai
   prompt_template: |
     Review the git diff for architecture violations in our layered architecture:
@@ -174,7 +174,7 @@ Enforce Vue-specific conventions in a frontend project.
 version: "1"
 task:
   name: vue-review
-  model: gpt-4o-mini
+  model: gpt-5.4-mini
   vendor: openai
   skill_prompts:
     - vue-best-practices
@@ -263,7 +263,7 @@ For reviews that need to run project-specific tools (linters, test suites) befor
 version: "1"
 task:
   name: smart-gate
-  model: gpt-4o
+  model: gpt-5.5
   vendor: openai
   prompt_template: |
     Run `cargo clippy --message-format=json` first using shell_exec to gather lint results.
@@ -295,14 +295,80 @@ task:
 
 This lets the agent gather data from project tooling before making its analysis, combining traditional static analysis with LLM reasoning.
 
+## Scenario 7: Local Pre-Commit & Pre-Push Self-Check (`clausura check`)
+
+Catch issues locally with colored findings and `- / +` fix diff previews before waiting on CI — without polluting `git status` with `clausura-output.sarif`:
+
+```bash
+# 1. Pre-commit: check staged changes only (skips LLM call automatically if index is empty)
+clausura check --staged
+
+# 2. Pre-push: check committed branch changes against origin/main
+clausura check --base origin/main
+
+# 3. Export Markdown or JSON locally when piping into other tools
+clausura check --staged --format markdown
+```
+
+Example terminal output when a finding includes a validated `suggestion`:
+
+```text
+✗ Gate violated (rust-review)
+  1 finding(s) · 1 violation(s) · 4,820 tokens · $0.0019 · 3.4s
+
+  [FAIL] rule `sql-injection`: 1 found (max 0) — Block SQL injection vulnerabilities
+
+  ERROR sql-injection  src/db.rs:42
+        User-controlled `id` is interpolated directly into SQL text.
+        Suggested fix:
+        -   42 │     let q = format!("SELECT * FROM users WHERE id = '{}'", id);
+        +      │     let q = "SELECT * FROM users WHERE id = $1";
+```
+
+To wire `clausura check --staged` as a Git pre-commit hook, copy [`examples/local-pre-commit-hook.sh`](../../examples/local-pre-commit-hook.sh) to `.git/hooks/pre-commit` (or add `clausura check --staged` to `lefthook.yml` / `.husky/pre-commit`).
+
+## Scenario 8: Inline PR/MR Review with One-Click Suggested Fixes
+
+Pair a review prompt or skill that encourages local `suggestion` blocks with `--publish-review` (or `post_pr_comment: 'true'` in GitHub Actions) so developers can apply fixes in one click right on the PR/MR diff:
+
+```yaml
+version: "1"
+task:
+  name: pr-review-with-fixes
+  model: claude-sonnet-5-5
+  vendor: anthropic
+  max_cost_usd: 0.35
+  prompt_template: |
+    Review the git diff for correctness and security regressions.
+    Rule IDs:
+    - "sql-injection" (error): non-parameterized SQL queries
+    - "unchecked-unwrap" (warning): panicking .unwrap()/.expect() on fallible input
+
+    When a fix is local to `location.line_start..=line_end` and unambiguous,
+    include `"suggestion"` with the exact replacement lines (preserving indentation,
+    without markdown code fences). Omit `"suggestion"` for multi-file refactors.
+
+  gating:
+    - rule: sql-injection
+      min_severity: error
+      max_findings: 0
+      action: fail
+    - rule: unchecked-unwrap
+      min_severity: warning
+      max_findings: 2
+      action: warn
+```
+
+Clausura validates every `suggestion` against the checked-out file lines before emitting SARIF `fixes` and GitHub ```` ```suggestion ```` / GitLab ```` ```suggestion:-N+0 ```` review threads. See [`examples/github-actions-inline-review.yml`](../../examples/github-actions-inline-review.yml) and [`examples/gitlab-ci-inline-review.yml`](../../examples/gitlab-ci-inline-review.yml).
+
 ## Selecting the Right Model
 
 | Task Type | Recommended Model | Why |
 |-----------|------------------|-----|
-| Security review | `gpt-4o` / `claude-sonnet-4` | Needs deep reasoning to spot subtle vulnerabilities |
-| Style/lint checks | `gpt-4o-mini` / `claude-haiku` | Pattern matching, not reasoning |
-| Architecture analysis | `gpt-4o` / `claude-sonnet-4` | Requires understanding project structure |
-| i18n coverage | `gpt-4o-mini` / `claude-haiku` | Classification task, fast and cheap |
+| Security review | `gpt-5.5` / `claude-sonnet-5-5` | Needs deep reasoning to spot subtle vulnerabilities |
+| Style/lint checks | `gpt-5.4-mini` / `claude-haiku-5-5` | Pattern matching, not reasoning |
+| Architecture analysis | `gpt-5.5` / `claude-sonnet-5-5` | Requires understanding project structure |
+| i18n coverage | `gpt-5.4-mini` / `claude-haiku-5-5` | Classification task, fast and cheap |
 | Local dev / offline | Ollama + `llama3.2` or `qwen2.5-coder` | No API cost, suitable for pre-commit hooks |
 
 → [LLM provider setup](llm-providers.md)

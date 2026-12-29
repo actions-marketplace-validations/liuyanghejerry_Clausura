@@ -10,11 +10,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+mod search;
+
 // ---------------------------------------------------------------------------
 // Tool trait
 // ---------------------------------------------------------------------------
 
 /// A tool that the agent can invoke.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait Tool: Send + Sync {
     /// Tool name (used by LLM to invoke)
@@ -49,6 +52,7 @@ pub struct SpillStore {
     task_id: String,
     seq: std::sync::atomic::AtomicU32,
     event_log: Option<Arc<crate::eventlog::EventLog>>,
+    max_inline_bytes: usize,
 }
 
 impl SpillStore {
@@ -58,7 +62,28 @@ impl SpillStore {
             task_id: task_id.to_string(),
             seq: std::sync::atomic::AtomicU32::new(0),
             event_log: None,
+            max_inline_bytes: MAX_OUTPUT_BYTES,
         }
+    }
+
+    /// Scale the inline tool-output byte limit to the task's `token_budget`
+    /// (~25% of budget at ~3 bytes/token, clamped to `[2 KiB, 32 KiB]`) so a
+    /// single tool call cannot immediately exhaust a small context budget.
+    pub fn with_token_budget(mut self, token_budget: u64) -> Self {
+        let scaled = (token_budget as usize).saturating_mul(3) / 4;
+        self.max_inline_bytes = scaled.clamp(2 * 1024, MAX_OUTPUT_BYTES);
+        self
+    }
+
+    /// Current inline byte limit before spilling to disk.
+    pub fn max_inline_bytes(&self) -> usize {
+        self.max_inline_bytes
+    }
+
+    /// Truncate `output` to this store's inline limit, spilling the full
+    /// output to disk when exceeded.
+    pub fn truncate_or_spill(&self, output: String) -> String {
+        truncate_output_with_spill(output, Some(self))
     }
 
     /// Record spills in the run event log (evaluation telemetry).
@@ -86,37 +111,103 @@ impl SpillStore {
     }
 }
 
-/// Truncate tool output to at most 32 KB or 1000 lines, whichever comes first.
-/// Appends a marker when truncation occurs.
-fn truncate_output_with_spill(output: String, spill: Option<&SpillStore>) -> String {
-    let mut keep_end = output.len();
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn output_keep_end(output: &str, max_bytes: usize) -> usize {
     let mut offset = 0usize;
     for (lines_kept, line) in output.split_inclusive('\n').enumerate() {
-        if lines_kept >= MAX_OUTPUT_LINES || offset + line.len() > MAX_OUTPUT_BYTES {
-            keep_end = offset;
-            break;
+        if lines_kept >= MAX_OUTPUT_LINES || offset + line.len() > max_bytes {
+            return offset;
         }
         offset += line.len();
     }
+    output.len()
+}
 
+fn format_byte_limit(max_bytes: usize) -> String {
+    if max_bytes.is_multiple_of(1024) {
+        format!("{}KB", max_bytes / 1024)
+    } else {
+        format!("{} bytes", max_bytes)
+    }
+}
+
+/// Truncate tool output to at most `max_bytes` (default 32 KB, or scaled via
+/// [`SpillStore::with_token_budget`]) or 1000 lines, whichever comes first.
+/// Appends a marker when truncation occurs.
+fn truncate_output_with_spill(output: String, spill: Option<&SpillStore>) -> String {
+    let max_bytes = spill.map_or(MAX_OUTPUT_BYTES, |s| s.max_inline_bytes);
+    let mut keep_end = output_keep_end(&output, max_bytes);
     if keep_end == output.len() {
         return output;
     }
+    // Single line exceeds max_bytes: still return a safe UTF-8 prefix instead of empty output.
+    if keep_end == 0 && !output.is_empty() {
+        keep_end = floor_char_boundary(&output, max_bytes);
+    }
+    let limit_label = format_byte_limit(max_bytes);
     let mut truncated = output[..keep_end].to_string();
     truncated.truncate(truncated.trim_end_matches('\n').len());
     match spill.and_then(|s| s.spill(&output)) {
         Some(loc) => truncated.push_str(&format!(
-            "\n... [output truncated: limit is 32KB or 1000 lines; \
+            "\n... [output truncated: limit is {limit_label} or 1000 lines; \
              full output ({} bytes, {} lines) saved to {} — read it with \
              read_file (offset/limit) to page through]",
             output.len(),
             output.lines().count(),
             loc.display(),
         )),
-        None => truncated.push_str(
-            "\n... [output truncated: limit is 32KB or 1000 lines, use offset/limit or a narrower query]",
-        ),
+        None => truncated.push_str(&format!(
+            "\n... [output truncated: limit is {limit_label} or 1000 lines, use offset/limit or a narrower query]"
+        )),
     }
+    truncated
+}
+
+fn truncate_read_file_output(
+    output: String,
+    path: &str,
+    offset: usize,
+    max_bytes: usize,
+) -> String {
+    let mut keep_end = output_keep_end(&output, max_bytes);
+    if keep_end == output.len() {
+        return output;
+    }
+    let single_oversized_line = keep_end == 0 && !output.is_empty();
+    if single_oversized_line {
+        keep_end = floor_char_boundary(&output, max_bytes);
+    }
+    let limit_label = format_byte_limit(max_bytes);
+    let consumed_lines = if single_oversized_line {
+        1
+    } else {
+        output[..keep_end].lines().count().max(1)
+    };
+    let next_offset = offset + consumed_lines;
+    let mut truncated = output[..keep_end].to_string();
+    truncated.truncate(truncated.trim_end_matches('\n').len());
+    let note = if single_oversized_line {
+        format!(
+            "\n... [line {offset} exceeded {limit_label} and was clipped; \
+             resume from the next line in {path} with read_file (offset={next_offset}, limit=1000)]"
+        )
+    } else {
+        format!(
+            "\n... [output truncated: limit is {limit_label} or 1000 lines; \
+             resume from the original file {path} with read_file (offset={next_offset}, limit=1000)]"
+        )
+    };
+    truncated.push_str(&note);
     truncated
 }
 
@@ -127,12 +218,14 @@ fn truncate_output_with_spill(output: String, spill: Option<&SpillStore>) -> Str
 /// Registry of available tools for the agent.
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
+    reported_findings: Option<Arc<std::sync::Mutex<Vec<crate::types::Finding>>>>,
 }
 
 impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: HashMap::new(),
+            reported_findings: None,
         }
     }
 
@@ -140,6 +233,34 @@ impl ToolRegistry {
     pub fn register<T: Tool + 'static>(&mut self, tool: T) {
         let name = tool.name().to_string();
         self.tools.insert(name, Arc::new(tool));
+    }
+
+    /// Register the built-in `report_finding` tool so the agent can submit
+    /// validated findings incrementally during the review loop.
+    pub fn register_report_finding(
+        &mut self,
+        workspace_root: PathBuf,
+        task_id: String,
+        allowed_rule_ids: Vec<String>,
+        ledger_enabled: bool,
+    ) {
+        let store = Arc::new(std::sync::Mutex::new(Vec::new()));
+        self.reported_findings = Some(store.clone());
+        self.register(ReportFindingTool::new(
+            workspace_root,
+            task_id,
+            allowed_rule_ids,
+            ledger_enabled,
+            store,
+        ));
+    }
+
+    /// Snapshot findings incrementally submitted via `report_finding`.
+    pub fn reported_findings(&self) -> Vec<crate::types::Finding> {
+        self.reported_findings
+            .as_ref()
+            .and_then(|m| m.lock().ok().map(|v| v.clone()))
+            .unwrap_or_default()
     }
 
     /// Get a tool by name.
@@ -173,7 +294,8 @@ impl Default for ToolRegistry {
 /// Reads a file relative to the workspace root. Path traversal is rejected.
 pub struct ReadFileTool {
     workspace_root: PathBuf,
-    spill: Option<Arc<SpillStore>>,
+    max_inline_bytes: usize,
+    staged_only: bool,
 }
 
 /// Resolve a path relative to the workspace root, enforcing sandbox restrictions.
@@ -214,14 +336,24 @@ impl ReadFileTool {
         let canonical_root = workspace_root.canonicalize().unwrap_or(workspace_root);
         Self {
             workspace_root: canonical_root,
-            spill: None,
+            max_inline_bytes: MAX_OUTPUT_BYTES,
+            staged_only: false,
         }
     }
 
-    /// Attach a spill store (if any) so oversized outputs are saved to disk
-    /// instead of being lost to truncation.
+    /// Read repository files from the staged Git index (`:<path>`) instead of
+    /// the working tree (preserving disk reads for `.clausura/` archive/spill files).
+    pub fn with_staged_only(mut self, staged_only: bool) -> Self {
+        self.staged_only = staged_only;
+        self
+    }
+
+    /// Inherit the dynamic inline byte cap from the spill store when present.
+    /// Truncated reads still resume directly from the original file.
     pub fn with_spill_maybe(mut self, store: Option<Arc<SpillStore>>) -> Self {
-        self.spill = store;
+        if let Some(s) = store {
+            self.max_inline_bytes = s.max_inline_bytes();
+        }
         self
     }
 
@@ -237,7 +369,11 @@ impl Tool for ReadFileTool {
     }
 
     fn description(&self) -> &str {
-        "Read the contents of a file. Path is relative to the workspace root."
+        if self.staged_only {
+            "Read the staged contents of a file from the Git index (:<path>). Path is relative to the workspace root."
+        } else {
+            "Read the contents of a file. Path is relative to the workspace root."
+        }
     }
 
     fn parameters(&self) -> Value {
@@ -265,7 +401,6 @@ impl Tool for ReadFileTool {
         let path_str = args["path"]
             .as_str()
             .ok_or_else(|| ToolError::ExecutionFailed("Missing 'path' argument".into()))?;
-        let resolved = self.resolve_path(path_str)?;
 
         let offset = args["offset"].as_u64().unwrap_or(1) as usize;
         let limit = args["limit"].as_u64().map(|l| l as usize);
@@ -273,6 +408,44 @@ impl Tool for ReadFileTool {
         if limit == Some(0) {
             return Ok(String::new());
         }
+
+        let clean_rel = crate::suppression::normalize_relative_repo_path(path_str);
+        let is_internal_archive = clean_rel
+            .as_deref()
+            .is_some_and(|p| p == ".clausura" || p.starts_with(".clausura/"));
+
+        if self.staged_only && !is_internal_archive {
+            let rel = clean_rel.ok_or_else(|| {
+                ToolError::SandboxViolation(format!("Invalid workspace-relative path: {path_str}"))
+            })?;
+            let spec = format!(":{rel}");
+            let out = tokio::process::Command::new("git")
+                .current_dir(&self.workspace_root)
+                .args(["show", &spec])
+                .output()
+                .await
+                .map_err(|e| ToolError::ExecutionFailed(format!("Git error: {e}")))?;
+            if !out.status.success() {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "File not found in staged Git index: {path_str}"
+                )));
+            }
+            let content = String::from_utf8_lossy(&out.stdout);
+            let max_take = limit.unwrap_or(MAX_OUTPUT_LINES + 1);
+            let result_lines: Vec<&str> = content
+                .lines()
+                .skip(offset.saturating_sub(1))
+                .take(max_take)
+                .collect();
+            return Ok(truncate_read_file_output(
+                result_lines.join("\n"),
+                path_str,
+                offset,
+                self.max_inline_bytes,
+            ));
+        }
+
+        let resolved = self.resolve_path(path_str)?;
 
         let file = tokio::fs::File::open(&resolved)
             .await
@@ -301,9 +474,11 @@ impl Tool for ReadFileTool {
             }
         }
 
-        Ok(truncate_output_with_spill(
+        Ok(truncate_read_file_output(
             result_lines.join("\n"),
-            self.spill.as_deref(),
+            path_str,
+            offset,
+            self.max_inline_bytes,
         ))
     }
 }
@@ -315,6 +490,8 @@ impl Tool for ReadFileTool {
 /// Runs git diff to get code changes.
 pub struct GitDiffTool {
     workspace_root: PathBuf,
+    review_range: Option<(String, String)>,
+    staged_only: bool,
     spill: Option<Arc<SpillStore>>,
 }
 
@@ -323,7 +500,23 @@ impl GitDiffTool {
         Self {
             workspace_root,
             spill: None,
+            review_range: None,
+            staged_only: false,
         }
+    }
+
+    /// Pin review diffs to committed changes, independent of worktree edits and
+    /// model-supplied base/staged arguments. Path and context remain available.
+    pub fn with_review_range(mut self, range: (String, String)) -> Self {
+        self.review_range = Some(range);
+        self
+    }
+
+    /// Pin review diffs to staged index changes (`git diff --cached`),
+    /// independent of model-supplied base/staged arguments.
+    pub fn with_staged_only(mut self, staged_only: bool) -> Self {
+        self.staged_only = staged_only;
+        self
     }
 
     /// Attach a spill store (if any) so oversized outputs are saved to disk
@@ -360,7 +553,20 @@ impl Tool for GitDiffTool {
     }
 
     fn description(&self) -> &str {
-        "Get the git diff. Use with 'base' to diff against a branch, or 'staged' for staged changes only."
+        if self.review_range.is_some() {
+            return "Get committed changes in the configured PR range. The range is fixed; \
+                    base and staged arguments do not override it. Use path to select a file \
+                    and context for surrounding lines.";
+        }
+        if self.staged_only {
+            return "Get staged changes in the Git index (`git diff --cached`). Staged mode is \
+                    fixed; base and staged arguments do not override it. Use path to select a \
+                    file and context for surrounding lines.";
+        }
+        "Get the git diff. Use 'base' to diff against a branch, or 'staged' for staged \
+         changes only. Prefer 'path' to scope the diff to a single file (much cheaper \
+         than diffing the whole repo), and 'context' to request more surrounding \
+         lines per hunk when validating a finding."
     }
 
     fn parameters(&self) -> Value {
@@ -374,6 +580,14 @@ impl Tool for GitDiffTool {
                 "staged": {
                     "type": "boolean",
                     "description": "Show staged changes only"
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Restrict the diff to this file (workspace-relative path)"
+                },
+                "context": {
+                    "type": "integer",
+                    "description": "Lines of surrounding context per hunk (--unified=N, default 3)"
                 }
             }
         })
@@ -382,16 +596,30 @@ impl Tool for GitDiffTool {
     async fn execute(&self, args: Value) -> Result<String, ToolError> {
         let base = args["base"].as_str();
         let staged = args["staged"].as_bool().unwrap_or(false);
+        let path = args["path"].as_str();
+        let context = args["context"].as_u64().filter(|c| *c <= 100);
 
-        let git_args: &[&str] = if let Some(base_ref) = base {
-            &["diff", base_ref]
+        let mut git_args: Vec<String> = vec!["diff".to_string()];
+        if let Some(c) = context {
+            git_args.push(format!("--unified={c}"));
+        }
+        if let Some((merge_base, head)) = &self.review_range {
+            git_args.push(merge_base.clone());
+            git_args.push(head.clone());
+        } else if self.staged_only {
+            git_args.push("--cached".to_string());
+        } else if let Some(base_ref) = base {
+            git_args.push(base_ref.to_string());
         } else if staged {
-            &["diff", "--cached"]
-        } else {
-            &["diff"]
-        };
+            git_args.push("--cached".to_string());
+        }
+        if let Some(p) = path {
+            git_args.push("--".to_string());
+            git_args.push(p.to_string());
+        }
+        let refs: Vec<&str> = git_args.iter().map(|s| s.as_str()).collect();
 
-        let output = self.run_git(git_args).await?;
+        let output = self.run_git(&refs).await?;
         Ok(truncate_output_with_spill(output, self.spill.as_deref()))
     }
 }
@@ -727,7 +955,7 @@ fn list_directory(
         let file_name = entry.file_name();
         let file_name_str = file_name.to_string_lossy();
 
-        if file_name_str == ".clausura" {
+        if file_name_str == ".clausura" || file_name_str == ".git" {
             continue;
         }
 
@@ -1212,6 +1440,162 @@ impl Tool for SkillTool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// ReportFindingTool (incremental finding submission)
+// ---------------------------------------------------------------------------
+
+/// Allows the agent to record validated findings incrementally as it reviews
+/// files, persisting each finding to the on-disk ledger and an in-memory store
+/// so findings survive context truncation and iteration limits.
+pub struct ReportFindingTool {
+    workspace_root: PathBuf,
+    task_id: String,
+    allowed_rule_ids: Vec<String>,
+    ledger_enabled: bool,
+    reported: Arc<std::sync::Mutex<Vec<crate::types::Finding>>>,
+}
+
+impl ReportFindingTool {
+    pub fn new(
+        workspace_root: PathBuf,
+        task_id: String,
+        allowed_rule_ids: Vec<String>,
+        ledger_enabled: bool,
+        reported: Arc<std::sync::Mutex<Vec<crate::types::Finding>>>,
+    ) -> Self {
+        Self {
+            workspace_root,
+            task_id,
+            allowed_rule_ids,
+            ledger_enabled,
+            reported,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for ReportFindingTool {
+    fn name(&self) -> &str {
+        "report_finding"
+    }
+
+    fn description(&self) -> &str {
+        "Record a verified code-review finding immediately so it is persisted across context truncation. \
+         Validates the finding schema on the spot and warns if rule_id does not match a configured gating rule."
+    }
+
+    fn parameters(&self) -> Value {
+        let rule_id_schema = if self.allowed_rule_ids.is_empty() {
+            serde_json::json!({
+                "type": "string",
+                "description": "Stable kebab-case rule identifier"
+            })
+        } else {
+            let mut unique = self.allowed_rule_ids.clone();
+            unique.sort();
+            unique.dedup();
+            serde_json::json!({
+                "type": "string",
+                "description": format!(
+                    "Rule identifier. Prefer an exact configured gating rule_id: {}",
+                    unique.join(", ")
+                )
+            })
+        };
+
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "rule_id": rule_id_schema,
+                "severity": {
+                    "type": "string",
+                    "enum": ["hint", "info", "warning", "error"],
+                    "description": "Finding severity"
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Concise description of the concrete issue"
+                },
+                "evidence": {
+                    "type": "string",
+                    "description": "Relevant code snippet or factual evidence supporting this finding"
+                },
+                "suggestion": {
+                    "type": "string",
+                    "description": "Optional exact replacement lines for location.line_start..=line_end (preserving indentation, without markdown fences). Omit unless a local fix is unambiguous."
+                },
+                "location": {
+                    "type": "object",
+                    "description": "Optional source code location",
+                    "properties": {
+                        "file": { "type": "string" },
+                        "line_start": { "type": "integer", "minimum": 1 },
+                        "line_end": { "type": "integer", "minimum": 1 },
+                        "column_start": { "type": "integer", "minimum": 0 },
+                        "column_end": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["file", "line_start", "line_end"]
+                }
+            },
+            "required": ["rule_id", "severity", "message"]
+        })
+    }
+
+    async fn execute(&self, mut args: Value) -> Result<String, ToolError> {
+        // Fill omitted column_start/column_end defaults in location objects.
+        if let Some(loc) = args.get_mut("location").and_then(|v| v.as_object_mut()) {
+            loc.entry("column_start").or_insert_with(|| Value::from(1));
+            loc.entry("column_end").or_insert_with(|| Value::from(1));
+            if !loc.contains_key("line_end") {
+                if let Some(start) = loc.get("line_start").cloned() {
+                    loc.insert("line_end".to_string(), start);
+                }
+            }
+        }
+        crate::agent::normalize_finding_value(&mut args);
+
+        let finding: crate::types::Finding = serde_json::from_value(args).map_err(|e| {
+            ToolError::ExecutionFailed(format!(
+                "Invalid finding payload ({e}). Required fields: rule_id (string), \
+                 severity (hint|info|warning|error), message (string); optional: evidence, location."
+            ))
+        })?;
+
+        if let Ok(mut guard) = self.reported.lock() {
+            guard.push(finding.clone());
+        }
+        if self.ledger_enabled {
+            let path = crate::agent::ledger_path(&self.workspace_root, &self.task_id);
+            let _ = crate::agent::append_findings_to_ledger(&path, std::slice::from_ref(&finding));
+        }
+
+        if !self.allowed_rule_ids.is_empty()
+            && !self
+                .allowed_rule_ids
+                .iter()
+                .any(|allowed| crate::rules::match_rule_pattern(allowed, &finding.rule_id))
+        {
+            let mut unique = self.allowed_rule_ids.clone();
+            unique.sort();
+            unique.dedup();
+            return Ok(format!(
+                "Finding recorded (rule_id='{}', severity={:?}). Note: '{}' does not match any \
+                 configured gating rule ({}). If this issue belongs to one of those rules, report \
+                 it with the exact configured rule_id.",
+                finding.rule_id,
+                finding.severity,
+                finding.rule_id,
+                unique.join(", ")
+            ));
+        }
+
+        Ok(format!(
+            "Finding recorded (rule_id='{}', severity={:?}).",
+            finding.rule_id, finding.severity
+        ))
+    }
+}
+
 /// Create the default set of tools for the given workspace root.
 /// If allowlist is empty, shell_exec is disabled (no commands allowed).
 ///
@@ -1225,9 +1609,57 @@ pub fn default_tools(
     shell_env_passthrough: &[String],
     spill: Option<Arc<SpillStore>>,
 ) -> ToolRegistry {
+    default_tools_for_range(
+        workspace_root,
+        allowlist,
+        shell_timeout_secs,
+        shell_env_passthrough,
+        spill,
+        None,
+    )
+}
+
+pub(crate) fn default_tools_for_range(
+    workspace_root: PathBuf,
+    allowlist: &[String],
+    shell_timeout_secs: u64,
+    shell_env_passthrough: &[String],
+    spill: Option<Arc<SpillStore>>,
+    review_range: Option<&(String, String)>,
+) -> ToolRegistry {
+    default_tools_with_mode(
+        workspace_root,
+        allowlist,
+        shell_timeout_secs,
+        shell_env_passthrough,
+        spill,
+        review_range,
+        false,
+    )
+}
+
+pub(crate) fn default_tools_with_mode(
+    workspace_root: PathBuf,
+    allowlist: &[String],
+    shell_timeout_secs: u64,
+    shell_env_passthrough: &[String],
+    spill: Option<Arc<SpillStore>>,
+    review_range: Option<&(String, String)>,
+    staged_only: bool,
+) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
-    registry.register(ReadFileTool::new(workspace_root.clone()).with_spill_maybe(spill.clone()));
-    registry.register(GitDiffTool::new(workspace_root.clone()).with_spill_maybe(spill.clone()));
+    let mut read_file = ReadFileTool::new(workspace_root.clone()).with_spill_maybe(spill.clone());
+    if staged_only && review_range.is_none() {
+        read_file = read_file.with_staged_only(true);
+    }
+    registry.register(read_file);
+    let mut git_diff = GitDiffTool::new(workspace_root.clone()).with_spill_maybe(spill.clone());
+    if let Some(range) = review_range {
+        git_diff = git_diff.with_review_range(range.clone());
+    } else if staged_only {
+        git_diff = git_diff.with_staged_only(true);
+    }
+    registry.register(git_diff);
     registry.register(
         ShellExecTool::new(
             workspace_root.clone(),
@@ -1238,6 +1670,7 @@ pub fn default_tools(
         .with_spill_maybe(spill.clone()),
     );
     registry.register(ListFilesTool::new(workspace_root.clone()).with_spill_maybe(spill.clone()));
+    search::register(&mut registry, &workspace_root, spill.clone());
     registry.register(GrepTool::new(workspace_root).with_spill_maybe(spill));
     registry
 }
@@ -1480,7 +1913,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_read_file_output_spills_full_content_to_archives() {
+    async fn test_read_file_truncation_resumes_from_original_file() {
         let (_tmp, root) = setup_workspace();
         let test_file = root.join("big.txt");
         let mut content = String::new();
@@ -1489,41 +1922,24 @@ mod tests {
         }
         std::fs::write(&test_file, &content).unwrap();
 
-        let tool = ReadFileTool::new(root.clone())
-            .with_spill_maybe(Some(Arc::new(SpillStore::new(root.clone(), "spill-test"))));
+        let tool = ReadFileTool::new(root.clone());
         let result = tool
             .execute(serde_json::json!({"path": "big.txt"}))
             .await
             .unwrap();
 
-        // The inline result is truncated and carries a locator hint...
         assert!(result.contains("[output truncated:"));
-        assert!(result.contains("saved to"));
-        assert!(result.contains("tool-output-spill-test-1.txt"));
-        assert!(result.contains("read_file (offset/limit)"));
+        assert!(result.contains("original file big.txt"));
+        assert!(result.contains("offset=1001"));
+        assert!(!result.contains("saved to"));
         assert!(!result.contains("line 1500"));
 
-        // ...and the full *tool output* (everything the tool read before the
-        // truncation marker was applied) is recoverable from the spill file.
-        // read_file caps its read at 1001 lines when no limit is given, so
-        // the spill holds those 1001 lines — the agent can page further with
-        // offset/limit.
-        let spill = root
-            .join(".clausura")
-            .join("archives")
-            .join("tool-output-spill-test-1.txt");
-        assert!(spill.exists(), "spill file should exist");
-        let spilled = std::fs::read_to_string(&spill).unwrap();
-        let expected: String = content.lines().take(1001).collect::<Vec<_>>().join("\n");
-        assert_eq!(
-            spilled, expected,
-            "spill file must hold the full pre-truncation output"
-        );
-        assert!(spilled.contains("line 1001"));
-        assert!(
-            !spilled.contains("line 1002"),
-            "read never reached line 1002"
-        );
+        let remainder = tool
+            .execute(serde_json::json!({"path": "big.txt", "offset": 1001, "limit": 500}))
+            .await
+            .unwrap();
+        assert!(remainder.starts_with("line 1001\n"));
+        assert!(remainder.ends_with("line 1500"));
     }
 
     #[tokio::test]
@@ -1581,24 +1997,69 @@ mod tests {
     // -----------------------------------------------------------------------
 
     async fn init_git_repo(root: &Path) {
+        run_git_in(root, &["init"]).await;
+        run_git_in(root, &["config", "user.email", "test@test.com"]).await;
+        run_git_in(root, &["config", "user.name", "Test"]).await;
+    }
+
+    /// Run `git <args...>` inside `root`. Args exclude the program name.
+    async fn run_git_in(root: &Path, args: &[&str]) {
         tokio::process::Command::new("git")
-            .args(["init"])
+            .args(args)
             .current_dir(root)
             .output()
             .await
             .unwrap();
-        tokio::process::Command::new("git")
-            .args(["config", "user.email", "test@test.com"])
-            .current_dir(root)
-            .output()
+    }
+
+    #[tokio::test]
+    async fn test_review_range_in_clean_diverged_checkout() {
+        let (_tmp, root) = setup_workspace();
+        init_git_repo(&root).await;
+        std::fs::write(root.join("shared.txt"), "original\n").unwrap();
+        run_git_in(&root, &["add", "."]).await;
+        run_git_in(&root, &["commit", "-m", "initial"]).await;
+        run_git_in(&root, &["branch", "review-base"]).await;
+        run_git_in(&root, &["checkout", "-b", "feature"]).await;
+        std::fs::write(root.join("feature.txt"), "PR change\n").unwrap();
+        run_git_in(&root, &["add", "."]).await;
+        run_git_in(&root, &["commit", "-m", "feature"]).await;
+        run_git_in(&root, &["checkout", "review-base"]).await;
+        std::fs::write(root.join("base-only.txt"), "unrelated base change\n").unwrap();
+        run_git_in(&root, &["add", "."]).await;
+        run_git_in(&root, &["commit", "-m", "base advanced"]).await;
+        run_git_in(&root, &["checkout", "feature"]).await;
+
+        assert!(GitDiffTool::new(root.clone())
+            .execute(serde_json::json!({}))
+            .await
+            .unwrap()
+            .is_empty());
+        let range = crate::executor::resolve_review_range(&root, "review-base")
             .await
             .unwrap();
-        tokio::process::Command::new("git")
-            .args(["config", "user.name", "Test"])
-            .current_dir(root)
-            .output()
+        let tool = GitDiffTool::new(root.clone()).with_review_range(range);
+        let diff = tool.execute(serde_json::json!({})).await.unwrap();
+        assert!(diff.contains("PR change"));
+        assert!(!diff.contains("base-only"));
+        // Dirty worktrees and model-supplied arguments cannot change the PR scope.
+        std::fs::write(root.join("shared.txt"), "local edit\n").unwrap();
+        let fixed = tool
+            .execute(serde_json::json!({"base": "HEAD", "staged": true}))
             .await
             .unwrap();
+        assert_eq!(diff, fixed);
+        assert!(tool
+            .execute(serde_json::json!({"path": "shared.txt"}))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(crate::executor::resolve_review_range(&root, "missing-ref")
+            .await
+            .is_err());
+        assert!(crate::executor::resolve_review_range(&root, "--help")
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -1661,6 +2122,80 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.is_empty(), "Expected non-empty diff against HEAD");
+    }
+
+    #[tokio::test]
+    async fn test_git_diff_scoped_to_single_file() {
+        let (_tmp, root) = setup_workspace();
+        init_git_repo(&root).await;
+
+        std::fs::write(root.join("a.txt"), "a1").unwrap();
+        std::fs::write(root.join("b.txt"), "b1").unwrap();
+        run_git_in(&root, &["add", "."]).await;
+        run_git_in(&root, &["commit", "-m", "initial"]).await;
+
+        std::fs::write(root.join("a.txt"), "a2").unwrap();
+        std::fs::write(root.join("b.txt"), "b2").unwrap();
+
+        let tool = GitDiffTool::new(root.clone());
+        let result = tool
+            .execute(serde_json::json!({"base": "HEAD", "path": "a.txt"}))
+            .await
+            .unwrap();
+        assert!(result.contains("a.txt"), "diff must cover a.txt: {result}");
+        assert!(
+            !result.contains("b.txt"),
+            "diff must not cover b.txt: {result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_git_diff_context_lines() {
+        let (_tmp, root) = setup_workspace();
+        init_git_repo(&root).await;
+
+        // 12 numbered lines committed, then line 6 is changed.
+        let original: String = (1..=12).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(root.join("file.txt"), original).unwrap();
+        run_git_in(&root, &["add", "."]).await;
+        run_git_in(&root, &["commit", "-m", "initial"]).await;
+        let modified: String = (1..=12)
+            .map(|i| {
+                if i == 6 {
+                    "line CHANGED\n".to_string()
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect();
+        std::fs::write(root.join("file.txt"), modified).unwrap();
+
+        let tool = GitDiffTool::new(root.clone());
+        let narrow = tool
+            .execute(serde_json::json!({"base": "HEAD", "context": 0}))
+            .await
+            .unwrap();
+        let wide = tool
+            .execute(serde_json::json!({"base": "HEAD", "context": 10}))
+            .await
+            .unwrap();
+
+        // --unified=0: no context lines (only the changed line + markers).
+        let narrow_context = narrow.lines().any(|l| l.starts_with(' ') && !l.is_empty());
+        assert!(
+            !narrow_context,
+            "--unified=0 must not include context lines: {narrow}"
+        );
+        // --unified=10: the change is at line 6 of 12, so both line 1 and
+        // line 12 fall inside the hunk as context.
+        assert!(
+            wide.contains("line 1\n") || wide.contains(" line 1"),
+            "wide hunk should reach line 1: {wide}"
+        );
+        assert!(
+            wide.contains("line 12"),
+            "wide hunk should reach line 12: {wide}"
+        );
     }
 
     #[tokio::test]
@@ -2082,13 +2617,15 @@ mod tests {
         let (_tmp, root) = setup_workspace();
         let registry = default_tools(root, &[], 120, &[], None);
         let defs = registry.list_definitions();
-        assert_eq!(defs.len(), 5);
+        assert_eq!(defs.len(), 7);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert!(names.contains(&"read_file"));
         assert!(names.contains(&"git_diff"));
         assert!(names.contains(&"shell_exec"));
         assert!(names.contains(&"list_files"));
         assert!(names.contains(&"grep"));
+        assert!(names.contains(&"rg"));
+        assert!(names.contains(&"fd"));
     }
 
     #[test]
@@ -2726,6 +3263,85 @@ mod tests {
             result.contains("git version"),
             "Expected git version output, got: {}",
             result
+        );
+    }
+
+    #[tokio::test]
+    async fn test_report_finding_tool_validates_warns_unknown_rule_and_persists() {
+        let (_tmp, root) = setup_workspace();
+        let mut reg = ToolRegistry::new();
+        reg.register_report_finding(
+            root.clone(),
+            "task-rf".into(),
+            vec!["hardcoded-secret".into()],
+            true,
+        );
+        let tool = reg.get("report_finding").unwrap();
+
+        let err = tool
+            .execute(serde_json::json!({"rule_id": "hardcoded-secret"}))
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains("Invalid finding payload"));
+
+        let warn_out = tool
+            .execute(serde_json::json!({
+                "rule_id": "hardcoded-credential",
+                "severity": "critical",
+                "message": "Found leaked token",
+                "evidence": "TOKEN=abc",
+                "location": {"file": "src/a.rs", "line_start": 10}
+            }))
+            .await
+            .unwrap();
+        assert!(warn_out.contains("does not match any configured gating rule"));
+        assert!(warn_out.contains("hardcoded-secret"));
+
+        let ok_out = tool
+            .execute(serde_json::json!({
+                "rule_id": "hardcoded-secret",
+                "severity": "error",
+                "message": "Real secret"
+            }))
+            .await
+            .unwrap();
+        assert!(!ok_out.contains("does not match"));
+
+        let reported = reg.reported_findings();
+        assert_eq!(reported.len(), 2);
+        assert_eq!(reported[0].severity, crate::types::Severity::Error);
+        assert_eq!(reported[0].location.as_ref().unwrap().line_end, 10);
+    }
+
+    #[test]
+    fn test_spill_store_scales_inline_limit_with_token_budget() {
+        let (_tmp, root) = setup_workspace();
+        let small = SpillStore::new(root.clone(), "small").with_token_budget(4_000);
+        assert_eq!(small.max_inline_bytes(), 3_000);
+
+        let tiny = SpillStore::new(root.clone(), "tiny").with_token_budget(500);
+        assert_eq!(tiny.max_inline_bytes(), 2 * 1024);
+
+        let large = SpillStore::new(root.clone(), "large").with_token_budget(100_000);
+        assert_eq!(large.max_inline_bytes(), MAX_OUTPUT_BYTES);
+
+        let payload = "a".repeat(4_000);
+        let truncated = normalize_separators(&small.truncate_or_spill(payload));
+        assert!(truncated.contains("saved to .clausura/archives/tool-output-small-1.txt"));
+        assert!(truncated.contains("limit is 3000 bytes"));
+    }
+
+    #[test]
+    fn test_read_file_oversized_single_line_returns_prefix_and_advances_offset() {
+        let long_line = format!("{}\nsecond line\n", "x".repeat(5_000));
+        let out = truncate_read_file_output(long_line, "archive.log", 6, 3_000);
+        assert!(
+            out.starts_with(&"x".repeat(100)),
+            "must return prefix instead of empty string"
+        );
+        assert!(
+            out.contains("offset=7"),
+            "next offset must advance past the oversized line, got: {out}"
         );
     }
 }

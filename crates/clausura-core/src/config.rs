@@ -8,8 +8,9 @@
 /// The API key is NEVER read from the YAML file — it must come from
 /// a CLI flag or the `CLAUSURA_API_KEY` environment variable.
 use crate::types::{
-    AmbiguityPolicy, ConfigError, GateAction, GateRule, OnIncompletePolicy, Severity, TaskContract,
-    VendorConfig,
+    AmbiguityPolicy, BlastRadiusConfig, ConfigError, ContractSummaryConfig, GateAction, GateRule,
+    OnIncompletePolicy, Severity, ShardBudget, ShardIncompletePolicy, ShardingConfig, ShardingMode,
+    TaskContract, VendorConfig, VendorType,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,24 @@ pub struct Config {
     pub workspace: PathBuf,
     /// Output path for SARIF results.
     pub output: PathBuf,
+    /// Optional path for the machine-readable run summary JSON
+    /// (`--summary`). Written by the executor at the end of a run; carries
+    /// `status`, `reason`, findings count, exit code, token usage, and
+    /// duration. `None` disables the summary (non-sharded default).
+    pub summary: Option<PathBuf>,
+    /// Optional path for a rendered Markdown review report (`--markdown`).
+    pub markdown: Option<PathBuf>,
+    /// Optional baseline JSON file (`--baseline`); matching legacy findings are
+    /// excluded from gating so only newly introduced findings block CI.
+    pub baseline: Option<PathBuf>,
+    /// Optional path to write the current findings as a baseline file
+    /// (`--write-baseline`).
+    pub write_baseline: Option<PathBuf>,
+    /// Explicit committed review range (merge-base SHA, head SHA), set by `--base`.
+    pub review_range: Option<(String, String)>,
+    /// Optional content-addressed shard cache directory (`--shard-cache-dir` or
+    /// `CLAUSURA_SHARD_CACHE_DIR`), also usable when auto-sharding activates.
+    pub shard_cache_dir: Option<PathBuf>,
     /// Whether to resume from a previous checkpoint.
     pub resume: bool,
     /// Log output format.
@@ -65,7 +84,7 @@ struct YamlTaskConfig {
     #[serde(default)]
     model: String,
     #[serde(default)]
-    vendor: String,
+    vendor: VendorConfig,
     #[serde(default = "default_prompt")]
     prompt_template: String,
     #[serde(default)]
@@ -74,6 +93,16 @@ struct YamlTaskConfig {
     token_budget: u64,
     #[serde(default)]
     max_total_tokens: Option<u64>,
+    #[serde(default)]
+    max_cost_usd: Option<f64>,
+    #[serde(default)]
+    pricing: std::collections::BTreeMap<String, crate::types::ModelPrice>,
+    #[serde(default)]
+    max_output_tokens: Option<u32>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default = "default_prompt_caching")]
+    prompt_caching: bool,
     #[serde(default)]
     auto_compact: bool,
     #[serde(default = "default_max_compactions")]
@@ -98,25 +127,169 @@ struct YamlTaskConfig {
     mcp_servers: Vec<YamlMcpServerConfig>,
     #[serde(default)]
     preflight: Vec<YamlPreflightCheck>,
+    #[serde(default)]
+    sharding: Option<YamlShardingConfig>,
+    #[serde(default)]
+    verify: crate::types::VerifyConfig,
 }
 
 #[derive(Debug, Deserialize)]
 struct YamlGateRule {
     rule: String,
+    #[serde(default)]
     description: String,
     min_severity: String,
     max_findings: u32,
     action: String,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    exclude_paths: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct YamlMcpServerConfig {
     name: String,
+    #[serde(default)]
     command: String,
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
     env: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    headers: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    required: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct YamlBlastRadiusConfig {
+    #[serde(default = "yaml_default_true")]
+    enabled: bool,
+    #[serde(default = "yaml_default_max_symbols_per_shard")]
+    max_symbols_per_shard: usize,
+    #[serde(default = "yaml_default_max_callers_per_symbol")]
+    max_callers_per_symbol: usize,
+}
+
+impl Default for YamlBlastRadiusConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_symbols_per_shard: yaml_default_max_symbols_per_shard(),
+            max_callers_per_symbol: yaml_default_max_callers_per_symbol(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct YamlContractSummaryConfig {
+    #[serde(default = "yaml_default_true")]
+    enabled: bool,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default = "yaml_default_contract_summary_timeout_secs")]
+    timeout_secs: u64,
+}
+
+impl Default for YamlContractSummaryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: None,
+            timeout_secs: yaml_default_contract_summary_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct YamlShardingConfig {
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    base: String,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default = "yaml_default_auto_threshold_bytes")]
+    auto_threshold_bytes: usize,
+    #[serde(default = "yaml_default_auto_threshold_files")]
+    auto_threshold_files: usize,
+    #[serde(default = "yaml_default_max_diff_bytes")]
+    max_diff_bytes: usize,
+    #[serde(default = "yaml_default_max_files_per_shard")]
+    max_files_per_shard: usize,
+    #[serde(default = "yaml_default_max_splits")]
+    max_splits: u32,
+    #[serde(default = "yaml_default_shard_context_lines")]
+    context_lines: u32,
+    #[serde(default)]
+    per_shard: ShardBudget,
+    #[serde(default)]
+    max_total_cost_usd: Option<f64>,
+    #[serde(default)]
+    on_shard_incomplete: String,
+    #[serde(default)]
+    risk_patterns: std::collections::BTreeMap<String, String>,
+    #[serde(default = "yaml_default_shard_concurrency")]
+    concurrency: usize,
+    #[serde(default = "yaml_default_true")]
+    ignore_lockfiles: bool,
+    #[serde(default)]
+    exclude_paths: Vec<String>,
+    #[serde(default = "yaml_default_true")]
+    pr_context: bool,
+    #[serde(default)]
+    blast_radius: YamlBlastRadiusConfig,
+    #[serde(default)]
+    contract_summary: YamlContractSummaryConfig,
+    #[serde(default)]
+    cache_dir: Option<PathBuf>,
+}
+
+fn yaml_default_true() -> bool {
+    true
+}
+
+fn yaml_default_auto_threshold_bytes() -> usize {
+    40 * 1024
+}
+
+fn yaml_default_auto_threshold_files() -> usize {
+    6
+}
+
+fn yaml_default_max_symbols_per_shard() -> usize {
+    12
+}
+
+fn yaml_default_max_callers_per_symbol() -> usize {
+    5
+}
+
+fn yaml_default_contract_summary_timeout_secs() -> u64 {
+    60
+}
+
+fn yaml_default_shard_concurrency() -> usize {
+    1
+}
+
+fn yaml_default_max_diff_bytes() -> usize {
+    128 * 1024
+}
+
+fn yaml_default_max_files_per_shard() -> usize {
+    8
+}
+
+fn yaml_default_max_splits() -> u32 {
+    3
+}
+
+fn yaml_default_shard_context_lines() -> u32 {
+    20
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,6 +322,11 @@ fn default_prompt() -> String {
     "{{task_description}}".to_string()
 }
 
+/// Empty optional CI inputs should not hide lower-priority configuration.
+fn nonempty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
 fn default_token_budget() -> u64 {
     32000
 }
@@ -170,6 +348,10 @@ fn default_max_compactions() -> u32 {
 }
 
 fn default_findings_ledger() -> bool {
+    true
+}
+
+fn default_prompt_caching() -> bool {
     true
 }
 
@@ -212,6 +394,28 @@ fn parse_on_incomplete(s: &str) -> OnIncompletePolicy {
     }
 }
 
+fn parse_shard_mode(s: &str) -> Result<ShardingMode, ConfigError> {
+    match s.trim().to_lowercase().as_str() {
+        "always" | "" => Ok(ShardingMode::Always),
+        "auto" => Ok(ShardingMode::Auto),
+        "off" => Ok(ShardingMode::Off),
+        other => Err(ConfigError::ValidationError(format!(
+            "sharding.mode must be one of always|auto|off, got '{other}'"
+        ))),
+    }
+}
+
+fn parse_shard_policy(s: &str) -> Result<ShardIncompletePolicy, ConfigError> {
+    match s.to_lowercase().as_str() {
+        "bisect" | "" => Ok(ShardIncompletePolicy::Bisect),
+        "fail" => Ok(ShardIncompletePolicy::Fail),
+        "pass" => Ok(ShardIncompletePolicy::Pass),
+        other => Err(ConfigError::ValidationError(format!(
+            "sharding.on_shard_incomplete must be one of bisect|fail|pass, got '{other}'"
+        ))),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Validation
 // ---------------------------------------------------------------------------
@@ -226,14 +430,18 @@ fn validate_yaml(yaml: &YamlConfig) -> Result<(), ConfigError> {
             yaml.version
         )));
     }
-    if yaml.task.model.is_empty() && std::env::var("CLAUSURA_MODEL").is_err() {
-        return Err(ConfigError::ValidationError(
-            "task.model is required (or set CLAUSURA_MODEL)".into(),
-        ));
-    }
     if yaml.task.token_budget == 0 {
         return Err(ConfigError::ValidationError(
             "task.token_budget must be > 0".into(),
+        ));
+    }
+    if yaml
+        .task
+        .max_cost_usd
+        .is_some_and(|v| !v.is_finite() || v <= 0.0)
+    {
+        return Err(ConfigError::ValidationError(
+            "task.max_cost_usd must be a finite positive number".into(),
         ));
     }
     if yaml.task.max_total_tokens == Some(0) {
@@ -241,12 +449,25 @@ fn validate_yaml(yaml: &YamlConfig) -> Result<(), ConfigError> {
             "task.max_total_tokens must be > 0 when set".into(),
         ));
     }
+    if yaml.task.max_output_tokens == Some(0) {
+        return Err(ConfigError::ValidationError(
+            "task.max_output_tokens must be > 0 when set".into(),
+        ));
+    }
+    if let Some(temp) = yaml.task.temperature {
+        if !(0.0..=2.0).contains(&temp) || !temp.is_finite() {
+            return Err(ConfigError::ValidationError(
+                "task.temperature must be between 0.0 and 2.0".into(),
+            ));
+        }
+    }
     if yaml.task.timeout_secs == 0 {
         return Err(ConfigError::ValidationError(
             "task.timeout_secs must be > 0".into(),
         ));
     }
-    // Validate MCP server names are non-empty and unique.
+    // Validate MCP server names are non-empty, unique, and specify either
+    // a stdio `command` or a remote `url` (mutually exclusive).
     {
         let mut seen = std::collections::HashSet::new();
         for s in &yaml.task.mcp_servers {
@@ -261,6 +482,59 @@ fn validate_yaml(yaml: &YamlConfig) -> Result<(), ConfigError> {
                     s.name
                 )));
             }
+            let has_cmd = !s.command.trim().is_empty();
+            let has_url = s.url.as_deref().is_some_and(|u| !u.trim().is_empty());
+            if !has_cmd && !has_url {
+                return Err(ConfigError::ValidationError(format!(
+                    "MCP server '{}': must specify either 'command' or 'url'",
+                    s.name
+                )));
+            }
+            if has_cmd && has_url {
+                return Err(ConfigError::ValidationError(format!(
+                    "MCP server '{}': specify either 'command' or 'url', not both",
+                    s.name
+                )));
+            }
+        }
+    }
+    if let Some(sh) = &yaml.task.sharding {
+        let mode = parse_shard_mode(&sh.mode)?;
+        if mode != ShardingMode::Off && sh.base.trim().is_empty() {
+            return Err(ConfigError::ValidationError(
+                "sharding.base must be a non-empty git ref".into(),
+            ));
+        }
+        if sh.max_diff_bytes == 0 {
+            return Err(ConfigError::ValidationError(
+                "sharding.max_diff_bytes must be > 0".into(),
+            ));
+        }
+        if sh.max_files_per_shard == 0 {
+            return Err(ConfigError::ValidationError(
+                "sharding.max_files_per_shard must be > 0".into(),
+            ));
+        }
+        if sh.concurrency == 0 {
+            return Err(ConfigError::ValidationError(
+                "sharding.concurrency must be > 0".into(),
+            ));
+        }
+        if sh.context_lines > 100 {
+            return Err(ConfigError::ValidationError(
+                "sharding.context_lines must be <= 100".into(),
+            ));
+        }
+        parse_shard_policy(&sh.on_shard_incomplete)?;
+        let b = &sh.per_shard;
+        if b.token_budget == Some(0)
+            || b.max_total_tokens == Some(0)
+            || b.max_iterations == Some(0)
+            || b.timeout_secs == Some(0)
+        {
+            return Err(ConfigError::ValidationError(
+                "sharding.per_shard values must be > 0 when set".into(),
+            ));
         }
     }
     Ok(())
@@ -316,7 +590,7 @@ impl Config {
         let (yaml_task, config_path) = if let Some(ref path) = yaml_path {
             let content = std::fs::read_to_string(path)
                 .map_err(|e| ConfigError::FileNotFound(format!("{}: {}", path.display(), e)))?;
-            let yaml: YamlConfig = serde_yaml::from_str(&content)
+            let yaml: YamlConfig = yaml_serde::from_str(&content)
                 .map_err(|e| ConfigError::ParseError(format!("YAML error: {}", e)))?;
             validate_yaml(&yaml)?;
             (yaml.task, Some(path.clone()))
@@ -328,11 +602,16 @@ impl Config {
                     description: String::new(),
                     skill_prompts: vec![],
                     model: String::new(),
-                    vendor: String::new(),
+                    vendor: VendorConfig::default(),
                     prompt_template: default_prompt(),
                     tool_allowlist: vec![],
                     token_budget: default_token_budget(),
                     max_total_tokens: None,
+                    max_cost_usd: None,
+                    pricing: Default::default(),
+                    max_output_tokens: None,
+                    temperature: None,
+                    prompt_caching: default_prompt_caching(),
                     auto_compact: false,
                     max_compactions: default_max_compactions(),
                     findings_ledger: default_findings_ledger(),
@@ -345,22 +624,44 @@ impl Config {
                     on_incomplete: default_on_incomplete(),
                     mcp_servers: vec![],
                     preflight: vec![],
+                    sharding: None,
+                    verify: crate::types::VerifyConfig::default(),
                 },
                 None,
             )
         };
 
         // ---- Layer 2: Environment variable + CLI overrides ----
-        let model = std::env::var("CLAUSURA_MODEL")
-            .ok()
-            .or_else(|| cli_model.map(|m| m.to_string()))
+        let model = nonempty_env("CLAUSURA_MODEL")
+            .or_else(|| {
+                cli_model
+                    .filter(|m| !m.trim().is_empty())
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| yaml_task.model.clone());
+        if config_path.is_some() && model.trim().is_empty() {
+            return Err(ConfigError::ValidationError(
+                "task.model is required (or set --model / CLAUSURA_MODEL)".into(),
+            ));
+        }
 
-        let vendor_input = std::env::var("CLAUSURA_VENDOR")
-            .ok()
-            .or_else(|| cli_vendor.map(|v| v.to_string()))
+        let mut vendor = nonempty_env("CLAUSURA_VENDOR")
+            .or_else(|| {
+                cli_vendor
+                    .filter(|v| !v.trim().is_empty())
+                    .map(str::to_string)
+            })
+            .map(|v| VendorConfig::from_name(&v))
             .unwrap_or_else(|| yaml_task.vendor.clone());
-        let vendor = VendorConfig::from_name(&vendor_input);
+        // Any OpenAI-compatible endpoint can be pointed at via env override,
+        // regardless of the vendor shorthand in the config (e.g. enterprise
+        // gateways and regional providers).
+        if let Ok(base_url) = std::env::var("CLAUSURA_BASE_URL") {
+            if !base_url.trim().is_empty() {
+                vendor.vendor_type = VendorType::OpenAiCompatible;
+                vendor.base_url = Some(base_url.trim().to_string());
+            }
+        }
 
         let token_budget = std::env::var("CLAUSURA_TOKEN_BUDGET")
             .ok()
@@ -368,10 +669,41 @@ impl Config {
             .or(cli_token_budget)
             .unwrap_or(yaml_task.token_budget);
 
+        let max_cost_usd = match std::env::var("CLAUSURA_MAX_COST_USD") {
+            Err(std::env::VarError::NotPresent) => yaml_task.max_cost_usd,
+            value => Some(
+                value
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| {
+                        ConfigError::ValidationError(
+                            "CLAUSURA_MAX_COST_USD must be a finite positive number".into(),
+                        )
+                    })?,
+            ),
+        };
+
         let max_total_tokens = std::env::var("CLAUSURA_MAX_TOTAL_TOKENS")
             .ok()
             .and_then(|v| v.parse().ok())
             .or(yaml_task.max_total_tokens);
+
+        let max_output_tokens = std::env::var("CLAUSURA_MAX_OUTPUT_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .or(yaml_task.max_output_tokens);
+
+        let temperature = std::env::var("CLAUSURA_TEMPERATURE")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|t| (0.0..=2.0).contains(t) && t.is_finite())
+            .or(yaml_task.temperature);
+
+        let prompt_caching = match std::env::var("CLAUSURA_PROMPT_CACHING") {
+            Ok(v) => matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+            Err(_) => yaml_task.prompt_caching,
+        };
 
         // Auto-compact: summarize dropped messages instead of bare truncation.
         let auto_compact = match std::env::var("CLAUSURA_AUTO_COMPACT") {
@@ -386,6 +718,13 @@ impl Config {
             Ok(v) => matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"),
             Err(_) => yaml_task.findings_ledger,
         };
+
+        // Findings verification (System One decision model): YAML
+        // `task.verify.*` with a boolean env override for the master switch.
+        let mut verify = yaml_task.verify;
+        if let Ok(v) = std::env::var("CLAUSURA_VERIFY") {
+            verify.enabled = matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        }
 
         let timeout = std::env::var("CLAUSURA_TIMEOUT")
             .ok()
@@ -406,9 +745,16 @@ impl Config {
             .unwrap_or(yaml_task.shell_timeout_secs);
 
         // ---- Layer 3: Environment variable overrides ----
-        let api_key = std::env::var("CLAUSURA_API_KEY")
-            .ok()
-            .or_else(|| cli_api_key.map(|s| s.to_string()));
+        let api_key = vendor
+            .api_key_env
+            .as_deref()
+            .and_then(nonempty_env)
+            .or_else(|| nonempty_env("CLAUSURA_API_KEY"))
+            .or_else(|| {
+                cli_api_key
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            });
 
         let ambiguity_str =
             std::env::var("CLAUSURA_AMBIGUITY_POLICY").unwrap_or(yaml_task.ambiguity_policy);
@@ -431,6 +777,8 @@ impl Config {
                 min_severity: parse_severity(&g.min_severity),
                 max_findings: g.max_findings,
                 action: parse_gate_action(&g.action),
+                paths: g.paths.clone(),
+                exclude_paths: g.exclude_paths.clone(),
             })
             .collect();
 
@@ -453,8 +801,9 @@ impl Config {
             }
             (parts.join("\n"), resolved)
         };
+        let prompt_template = crate::ci::render_template(&prompt_template);
 
-        Ok(Config {
+        let config = Config {
             config_path,
             task: TaskContract {
                 id: format!("task-{}", yaml_task.name.replace(' ', "-")),
@@ -466,6 +815,11 @@ impl Config {
                 tool_allowlist: yaml_task.tool_allowlist,
                 token_budget,
                 max_total_tokens,
+                max_cost_usd,
+                pricing: yaml_task.pricing,
+                max_output_tokens,
+                temperature,
+                prompt_caching,
                 auto_compact,
                 max_compactions,
                 findings_ledger,
@@ -485,6 +839,9 @@ impl Config {
                         command: s.command,
                         args: s.args,
                         env: s.env,
+                        url: s.url,
+                        headers: s.headers,
+                        required: s.required,
                     })
                     .collect(),
                 preflight: yaml_task
@@ -506,13 +863,65 @@ impl Config {
                         }
                     })
                     .collect(),
+                sharding: yaml_task.sharding.map(|s| {
+                    let mode = parse_shard_mode(&s.mode).unwrap_or(ShardingMode::Always);
+                    let policy = parse_shard_policy(&s.on_shard_incomplete)
+                        .unwrap_or(ShardIncompletePolicy::Bisect);
+                    let concurrency = std::env::var("CLAUSURA_SHARD_CONCURRENCY")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|&c| c > 0)
+                        .unwrap_or(s.concurrency);
+                    let cache_dir = nonempty_env("CLAUSURA_SHARD_CACHE_DIR")
+                        .map(PathBuf::from)
+                        .or(s.cache_dir);
+                    ShardingConfig {
+                        mode,
+                        base: s.base,
+                        paths: s.paths,
+                        auto_threshold_bytes: s.auto_threshold_bytes,
+                        auto_threshold_files: s.auto_threshold_files,
+                        max_diff_bytes: s.max_diff_bytes,
+                        max_files_per_shard: s.max_files_per_shard,
+                        max_splits: s.max_splits,
+                        context_lines: s.context_lines,
+                        per_shard: s.per_shard,
+                        max_total_cost_usd: s.max_total_cost_usd,
+                        on_shard_incomplete: policy,
+                        risk_patterns: s.risk_patterns,
+                        concurrency,
+                        ignore_lockfiles: s.ignore_lockfiles,
+                        exclude_paths: s.exclude_paths,
+                        pr_context: s.pr_context,
+                        blast_radius: BlastRadiusConfig {
+                            enabled: s.blast_radius.enabled,
+                            max_symbols_per_shard: s.blast_radius.max_symbols_per_shard,
+                            max_callers_per_symbol: s.blast_radius.max_callers_per_symbol,
+                        },
+                        contract_summary: ContractSummaryConfig {
+                            enabled: s.contract_summary.enabled,
+                            model: s.contract_summary.model.filter(|m| !m.trim().is_empty()),
+                            timeout_secs: s.contract_summary.timeout_secs.max(5),
+                        },
+                        cache_dir,
+                    }
+                }),
+                verify,
             },
             api_key,
             workspace,
             output,
+            summary: None,
+            markdown: None,
+            baseline: None,
+            write_baseline: None,
+            review_range: None,
+            shard_cache_dir: nonempty_env("CLAUSURA_SHARD_CACHE_DIR").map(PathBuf::from),
             resume,
             log_format,
-        })
+        };
+        crate::cost::validate(&config.task).map_err(ConfigError::ValidationError)?;
+        Ok(config)
     }
 }
 
@@ -717,6 +1126,7 @@ task:
             std::env::remove_var("CLAUSURA_VENDOR");
             std::env::remove_var("CLAUSURA_TOKEN_BUDGET");
             std::env::remove_var("CLAUSURA_MAX_TOTAL_TOKENS");
+            std::env::remove_var("CLAUSURA_MAX_COST_USD");
             std::env::remove_var("CLAUSURA_TIMEOUT");
             std::env::remove_var("CLAUSURA_AMBIGUITY_POLICY");
             std::env::remove_var("CLAUSURA_ON_INCOMPLETE");
@@ -1395,6 +1805,72 @@ task:
     }
 
     #[test]
+    fn cost_cap_validates_the_resolved_models_and_every_limit() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clean_env_vars();
+        let load = |content: &str| {
+            let file = write_yaml(content);
+            Config::load(
+                Some(file.path()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                std::env::current_dir().unwrap(),
+                "out.sarif".into(),
+                false,
+                LogFormat::Json,
+            )
+        };
+        let yaml = r#"
+version: "1"
+task:
+  name: cost
+  model: gateway/model
+  pricing:
+    gateway/model: { input_per_million: 0.125, output_per_million: 1.25 }
+  max_cost_usd: 2.0
+  sharding:
+    base: main
+    max_total_cost_usd: 1.5
+    per_shard:
+      max_cost_usd: 0.25
+"#;
+        let task = load(yaml).unwrap().task;
+        assert_eq!(task.max_cost_usd, Some(2.0));
+        let sh = task.sharding.unwrap();
+        assert_eq!(sh.max_total_cost_usd, Some(1.5));
+        assert_eq!(sh.per_shard.max_cost_usd, Some(0.25));
+        for (original, bad) in [
+            ("2.0", "0"),
+            ("1.5", ".nan"),
+            ("0.25", "-1"),
+            ("1.25", ".inf"),
+            ("0.125", "0"),
+            ("model: gateway/model", "model: model"),
+        ] {
+            assert!(load(&yaml.replace(original, bad)).is_err(), "{bad}");
+        }
+        assert!(load(&format!(
+            "{yaml}    contract_summary:\n      model: other\n"
+        ))
+        .is_err());
+        for bad in ["NaN", "inf", "0", "-1", "", "oops"] {
+            std::env::set_var("CLAUSURA_MAX_COST_USD", bad);
+            let result = load(yaml);
+            std::env::remove_var("CLAUSURA_MAX_COST_USD");
+            assert!(result.is_err(), "{bad}");
+        }
+        std::env::set_var("CLAUSURA_MAX_COST_USD", "0.5");
+        let result = load(yaml);
+        std::env::remove_var("CLAUSURA_MAX_COST_USD");
+        assert_eq!(result.unwrap().task.max_cost_usd, Some(0.5));
+    }
+
+    #[test]
     fn test_max_total_tokens_from_yaml() {
         let _guard = ENV_LOCK.lock().unwrap();
         clean_env_vars();
@@ -1532,6 +2008,7 @@ task:
 
     #[test]
     fn test_defaults_when_no_config_file() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let config = Config::load(
             None,
             Some("gpt-4o"),
@@ -2248,5 +2725,239 @@ task:
         assert_eq!(check.message_field, "message");
         assert_eq!(check.file_field, "file");
         assert_eq!(check.default_severity, "warning");
+    }
+
+    #[test]
+    fn test_sharding_config_defaults() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let yaml = r#"
+version: "1"
+task:
+  name: sharded-audit
+  model: gpt-4o
+  vendor: openai
+  token_budget: 8000
+  sharding:
+    base: origin/main
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        let sharding = config.task.sharding.expect("sharding must be parsed");
+        assert_eq!(sharding.base, "origin/main");
+        assert_eq!(sharding.max_diff_bytes, 128 * 1024);
+        assert_eq!(sharding.max_files_per_shard, 8);
+        assert_eq!(sharding.max_splits, 3);
+        assert_eq!(sharding.context_lines, 20);
+        assert_eq!(
+            sharding.on_shard_incomplete,
+            crate::types::ShardIncompletePolicy::Bisect
+        );
+        assert_eq!(sharding.per_shard, crate::types::ShardBudget::default());
+        assert!(sharding.paths.is_empty());
+    }
+
+    #[test]
+    fn test_sharding_config_full() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let yaml = r#"
+version: "1"
+task:
+  name: sharded-audit
+  model: gpt-4o
+  token_budget: 8000
+  sharding:
+    base: main
+    paths: ["packages/server/src"]
+    max_diff_bytes: 65536
+    max_files_per_shard: 4
+    max_splits: 5
+    context_lines: 10
+    on_shard_incomplete: fail
+    per_shard:
+      token_budget: 300000
+      max_total_tokens: 300000
+      max_iterations: 12
+      timeout_secs: 300
+    risk_patterns:
+      danger-zone: "danger_zone\\("
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        let sharding = config.task.sharding.unwrap();
+        assert_eq!(sharding.paths, vec!["packages/server/src"]);
+        assert_eq!(sharding.max_diff_bytes, 65536);
+        assert_eq!(sharding.max_files_per_shard, 4);
+        assert_eq!(sharding.max_splits, 5);
+        assert_eq!(sharding.context_lines, 10);
+        assert_eq!(
+            sharding.on_shard_incomplete,
+            crate::types::ShardIncompletePolicy::Fail
+        );
+        assert_eq!(sharding.per_shard.token_budget, Some(300000));
+        assert_eq!(sharding.per_shard.max_iterations, Some(12));
+        assert_eq!(
+            sharding
+                .risk_patterns
+                .get("danger-zone")
+                .map(String::as_str),
+            Some("danger_zone\\(")
+        );
+    }
+
+    #[test]
+    fn test_sharding_invalid_policy_rejected() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let yaml = r#"
+version: "1"
+task:
+  name: bad-policy
+  model: gpt-4o
+  token_budget: 8000
+  sharding:
+    base: main
+    on_shard_incomplete: explode
+"#;
+        let file = write_yaml(yaml);
+        let result = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_sharding_empty_base_rejected() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let yaml = r#"
+version: "1"
+task:
+  name: empty-base
+  model: gpt-4o
+  token_budget: 8000
+  sharding:
+    base: ""
+"#;
+        let file = write_yaml(yaml);
+        let result = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_no_sharding_section_is_none() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let yaml = r#"
+version: "1"
+task:
+  name: plain
+  model: gpt-4o
+  token_budget: 8000
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        assert!(config.task.sharding.is_none());
+    }
+
+    #[test]
+    fn test_base_url_env_overrides_vendor_endpoint() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::set_var("CLAUSURA_BASE_URL", "https://open.bigmodel.cn/api/paas/v4");
+        let yaml = r#"
+version: "1"
+task:
+  name: custom-endpoint
+  model: some-model
+  vendor: openai
+  token_budget: 8000
+"#;
+        let file = write_yaml(yaml);
+        let config = Config::load(
+            Some(file.path()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            std::env::current_dir().unwrap(),
+            "output.sarif".into(),
+            false,
+            LogFormat::Json,
+        )
+        .unwrap();
+        std::env::remove_var("CLAUSURA_BASE_URL");
+        assert_eq!(
+            config.task.vendor.vendor_type,
+            crate::types::VendorType::OpenAiCompatible
+        );
+        assert_eq!(
+            config.task.vendor.base_url.as_deref(),
+            Some("https://open.bigmodel.cn/api/paas/v4")
+        );
     }
 }

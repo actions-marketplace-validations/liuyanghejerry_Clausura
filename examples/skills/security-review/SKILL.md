@@ -7,6 +7,12 @@ description: 通用安全代码审查。检查 SQL 注入、XSS、硬编码密�
 
 请审查代码变更中的以下安全问题。对每个发现使用精确的 `rule_id`。
 
+## 审查方式
+
+如果上下文中提供了 shard manifest 与候选热点（CANDIDATE HOTSPOTS），
+优先从这些候选点入手验证，再通读剩余 diff；只读与变更 hunk 相关的
+源码上下文，不要为了"全面了解"而读取整个仓库。
+
 ## 检查清单
 
 ### SQL 注入
@@ -41,7 +47,7 @@ description: 通用安全代码审查。检查 SQL 注入、XSS、硬编码密�
 
 ## 输出格式
 
-对每个发现按以下 JSON 格式输出，放在 `findings` 数组中：
+对每个发现按以下 JSON 格式输出，放在 `findings` 数组中。若修复方案是局部且无歧义的代码替换，请额外提供 `suggestion`（替换 `line_start..=line_end` 的精确代码行，保留缩进，不要包裹 Markdown 代码块围栏）：
 
 ```json
 {
@@ -55,6 +61,7 @@ description: 通用安全代码审查。检查 SQL 注入、XSS、硬编码密�
     "line_end": 15,
     "column_start": 13,
     "column_end": 62
-  }
+  },
+  "suggestion": "  const sql = \"SELECT * FROM users WHERE name = ?\";"
 }
 ```

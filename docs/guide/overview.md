@@ -86,6 +86,7 @@ A **task** is a single Clausura run defined by a `.clausura.yaml` config file. I
 | `message` | string | Human-readable description of the issue |
 | `evidence` | string | The code or text that triggered the finding |
 | `location` | object? | Optional file/line/column range |
+| `suggestion` | string? | Optional exact replacement code for `location.line_start..=line_end` (validated against workspace source lines and emitted as SARIF `fixes` and one-click PR/MR suggestion blocks) |
 
 The LLM is instructed to output findings as a JSON array. Clausura validates every finding against its schema — schema mismatches fail loudly, not silently.
 
@@ -131,7 +132,7 @@ The LLM is instructed to output findings as a JSON array. Clausura validates eve
 ┌────────────────────────────┐
 │  Tools (sandboxed)         │
 │  read_file | list_files    │
-│  grep | git_diff           │
+│  rg | fd | grep | git_diff │
 │  shell_exec (allowlisted)  │
 └────────────────────────────┘
 ```
@@ -141,9 +142,11 @@ The LLM is instructed to output findings as a JSON array. Clausura validates eve
 - **Provider**: Abstracts over LLM APIs (OpenAI-compatible, Anthropic Messages, Custom). Handles auth, retries, and response parsing.
 - **Agent Loop**: The bounded reason→act→observe cycle. Manages context window truncation, archive hints, and checkpoint saves.
 - **Context Manager**: Tracks token usage, truncates older messages to stay within `token_budget`, archives dropped context.
-- **Tool Registry**: Five built-in tools with sandboxing — path confinement, command allowlisting, environment scrubbing.
+- **Tool Registry** provides workspace-scoped reads and searches, Git diffs, and allowlisted command execution with a scrubbed environment.
 - **Rule Engine**: Deterministic counting engine. No LLM. Pure logic.
-- **SARIF Formatter**: Writes findings to `clausura-output.sarif` in SARIF v2.1.0 format.
+- **SARIF Formatter**: Writes findings (including validated `fixes`) to `clausura-output.sarif` in SARIF v2.1.0 format.
+- **Review Publisher**: Publishes diff-hunk-aware inline threads with one-click suggestions to GitHub Pull Requests and GitLab Merge Requests, deduplicating by fingerprint across pushes.
+- **Local Self-Check (`clausura check`)**: Runs the same bounded review loop locally against working-tree, `--staged`, or branch changes with colored terminal diff previews and zero workspace SARIF clutter.
 - **Snapshot Manager**: SQLite-based checkpoint store for crash recovery (`--resume`).
 
 ## Design Decisions
@@ -168,4 +171,5 @@ Clausura is not an assistant. It's a pipeline gate. Every interactive prompt is 
 - [Set up your LLM provider →](llm-providers.md)
 - [Understand the configuration →](configuration.md)
 - [Design your gating rules →](gating.md)
+- [Filter false positives with findings verification →](findings-verification.md)
 - [See real-world scenarios →](scenarios.md)

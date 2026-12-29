@@ -53,12 +53,28 @@ Common issues, error codes, and debugging strategies for Clausura.
 
 **Symptom:** Run ends with exit code 2 and the error message includes "Agent run incomplete."
 
+The machine-readable cause is in the error (`incomplete_reason=...`), in the
+SARIF output (`invocations[0].properties.incompleteReason`), and — with
+`--summary <path>` — in a standalone summary JSON:
+
+| Reason code | Meaning | First fix to try |
+|---|---|---|
+| `context_limit` | Conversation couldn't be truncated further under `token_budget` | Shrink the input, or shard the audit |
+| `iteration_limit` | `max_iterations` exhausted without a final answer | More focused task; check for tool loops |
+| `token_cap` | Cumulative `max_total_tokens` reached | Split the work; shard the audit |
+| `cost_cap` | An LLM request could not fit the remaining USD budget or a response exceeded it | Check `cost_usd`, the [configured rates](configuration.md#usd-budgets) and the shard size |
+| `cost_unknown` | A request may have been billed without reliable usage or cost | Check the provider log before retrying. Require both token counters and, for automatic OpenRouter pricing, `usage.cost`. Set a manual price for BYOK. |
+| `length` | Model stopped at its own output length limit | Smaller task scope |
+| `timeout` | `timeout_secs` exceeded | Raise it or narrow scope |
+| `malformed_json` | Final answer never parsed as findings JSON | Check `findings_parse_failed` events in the run log; keep prompt explicit about JSON-only replies |
+| `shard_incomplete` | (Sharded runs) a shard never completed even after bisection | See the per-shard table in the summary JSON; lower `max_diff_bytes` |
+
 **Causes and fixes:**
 
 1. **Context exhausted.** The conversation grew beyond `token_budget` and couldn't be truncated further.
    - Increase `token_budget` (e.g., 32000 → 64000)
    - Reduce the size of the input (narrower diff, shorter prompt)
-   - Increase `max_iterations` if truncation keeps happening
+   - For large PRs, switch to the [sharded audit path](sharding.md) instead of raising budgets — one oversized run is exactly the failure mode sharding exists to prevent
 
 2. **Iteration limit reached.** The agent used all `max_iterations` without producing a final answer.
    - Increase `max_iterations` (e.g., 10 → 15)
@@ -69,6 +85,13 @@ Common issues, error codes, and debugging strategies for Clausura.
    - Increase `max_total_tokens` or remove it
    - Use a cheaper model
    - Reduce `token_budget` to limit per-request cost
+
+4. **Final answer never parsed (`malformed_json`).** The run's findings are
+   not lost: anything the agent reported mid-run is merged back from the
+   findings ledger, and the raw final answer is preserved in the run event
+   log (`findings_parse_failed` events carry the error class and a 2 KB
+   preview). Look there to tell "model output problem" apart from budget
+   problems.
 
 ### "Task timeout exceeded" (exit code 2)
 
@@ -110,12 +133,21 @@ This happens when the LLM calls a tool, isn't satisfied with the result, calls i
 
 **Symptom:** Error message says "X of Y finding(s) failed to match the Finding schema."
 
-The LLM produced JSON that doesn't match Clausura's expected finding format. Required fields: `rule_id`, `severity`, `message`, `evidence`. Optional: `location`.
+The LLM produced JSON that doesn't match Clausura's expected finding format. Required fields: `rule_id`, `severity`, `message`. Optional: `evidence`, `location`, `suggestion`.
 
 **Fixes:**
 - Include an example finding in your `prompt_template` showing the exact format
 - Use a more capable model that follows JSON schemas reliably
 - Check if the LLM is wrapping findings in extra nesting or using wrong field names
+
+### Inline PR/MR review comments not appearing (or appearing only in the overview)
+
+**Symptom:** `post_pr_comment: 'true'` or `--publish-review` ran, but inline diff threads did not appear on the PR/MR.
+
+- **Missing token permissions.** GitHub Actions jobs require `permissions: { contents: read, pull-requests: write }`. GitLab CI jobs require `GITLAB_TOKEN` (a Project or Group Access Token with `api` scope; default `CI_JOB_TOKEN` cannot create MR discussions).
+- **Finding is outside diff hunks.** GitHub and GitLab only allow inline diff threads on lines inside changed unified diff hunks. Findings on unchanged 1-hop caller files (`blast_radius`) or file-level findings (`line_start == 0`) are automatically placed under **Findings Outside Diff Hunks** in the top-level `<!-- clausura-review -->` overview comment so nothing is dropped.
+- **Finding already has an active thread from an earlier commit.** Clausura deduplicates inline threads across pushes using `<!-- clausura-finding:<fingerprint> -->` so follow-up commits don't spam duplicate threads.
+- **Preview classification locally.** Run `clausura publish --sarif clausura-output.sarif --summary summary.json --dry-run` to inspect how many findings are inline-eligible vs routed to the overview without making API calls.
 
 ### "Command not in allowlist" (shell_exec error)
 
@@ -143,9 +175,16 @@ clausura run --dry-run
 
 ## Debugging Strategies
 
-### 1. Use `--log-format pretty`
+### 1. Run `clausura check` (or `clausura run --log-format pretty`) locally
 
-By default, logs are JSON (designed for CI log processors). For local debugging:
+For interactive local debugging with colored findings and `- / +` suggested-fix previews (without writing `clausura-output.sarif`):
+
+```bash
+clausura check --staged     # or --base origin/main
+clausura check -v           # include live agent loop progress logs
+```
+
+When running `clausura run`, switch from default JSON logs to human-readable logs with:
 
 ```bash
 clausura run --log-format pretty
@@ -172,8 +211,11 @@ If a run was interrupted, inspect what the agent had done:
 
 ```bash
 clausura snapshot list
-clausura snapshot show
+clausura snapshot show --thread 'task-code-review@/absolute/path/to/workspace'
 ```
+
+Checkpoint thread IDs are workspace-scoped. A legacy unscoped checkpoint or a
+checkpoint from another workspace is not restored automatically.
 
 ### 5. Test with a small config first
 
@@ -182,7 +224,7 @@ Before running a full review pipeline, test with minimal settings:
 ```yaml
 task:
   name: test
-  model: gpt-4o-mini
+  model: gpt-5.4-mini
   vendor: openai
   prompt_template: "Look at the diff and tell me if you see any issues. Output {'findings': []}."
   token_budget: 4000
